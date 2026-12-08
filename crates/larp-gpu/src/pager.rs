@@ -119,6 +119,8 @@ pub struct Title {
     /// `g_mem_stream_category_budgets`: [`CATEGORIES`] budgets of eight
     /// bytes each.
     pub categories: usize,
+    /// Byte counts in the title's parallel table, one per quota in the same order.
+    pub category_used: usize,
 }
 
 /// The title's streaming categories, each with a budget of its own.
@@ -1178,6 +1180,32 @@ fn title_use() -> (u64, u64) {
     }
 }
 
+/// Take an observational copy without borrowing concurrently written title data.
+fn category_sample(address: usize) -> Option<[u64; CATEGORIES]> {
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    let mut values = [0u64; CATEGORIES];
+    let bytes = std::mem::size_of_val(&values);
+    let mut read = 0;
+    // SAFETY: the kernel checks the source, and the destination spans exactly 'bytes'.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), address as _, values.as_mut_ptr().cast(), bytes, &mut read)
+    };
+    (ok != 0 && read == bytes).then_some(values)
+}
+
+/// Temporary, lightweight streaming measurements for a controlled budget comparison.
+pub fn stream_diag_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_STREAM_DIAG").as_deref() == Ok("1"))
+}
+
+/// Optional DirectStorage queue snapshot for each pager reporting interval.
+static STORAGE_REPORT: OnceLock<fn()> = OnceLock::new();
+
+pub fn on_stream_report(report: fn()) {
+    let _ = STORAGE_REPORT.set(report);
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
@@ -1193,6 +1221,21 @@ pub(crate) fn line(frames: f64) {
         room: n[REFUSED_ROOM],
         room_bytes: n[REFUSED_ROOM_BYTES],
     };
+    if stream_diag_enabled() {
+        let (used, budget) = title_use();
+        let t = title();
+        let category_used = category_sample(t.category_used);
+        let category_budget = category_sample(t.categories);
+        tracing::info!(
+            category_used_bytes = ?category_used, category_budget_bytes = ?category_budget,
+            frames, refused_budget = n[REFUSED_BUDGET], maps_undone = n[REFUSED_MAPS],
+            refused_room = n[REFUSED_ROOM], pool_used_bytes = used, pool_budget_bytes = budget,
+            arena_committed_bytes = COMMITTED.load(Relaxed), "stream diagnostic: pager interval"
+        );
+        if let Some(report) = STORAGE_REPORT.get() {
+            report();
+        }
+    }
     let said = if must_note(refused, REFUSALS_HELD.load(Relaxed)) {
         let mut r = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
         let said = r.note(std::time::Instant::now(), refused);
@@ -1262,6 +1305,13 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn category_measurements_preserve_order_and_signal_unreadable_data() {
+        let expected = [11u64, 23, 31, 47, 5, 62, 70, 81, 98, 0];
+        assert_eq!(category_sample(expected.as_ptr() as usize), Some(expected));
+        assert_eq!(category_sample(0), None);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {

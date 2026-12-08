@@ -30,6 +30,7 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -405,6 +406,9 @@ struct Lane {
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    /// Opt-in birth times, one per submitted batch with reads still waiting.
+    /// Each marker ends at the sequence number of its batch's last read.
+    arrivals: Option<VecDeque<(u64, Instant)>>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -519,6 +523,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
+        if larp_gpu::pager::stream_diag_enabled() {
+            larp_gpu::pager::on_stream_report(report_queue_age);
+        }
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
@@ -549,6 +556,29 @@ fn depth_now() -> (usize, usize) {
         .lanes
         .values()
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
+}
+
+/// A nonblocking snapshot of submitted reads. Unknown while the lock is busy.
+fn report_queue_age() {
+    let Some(scheduler) = scheduler() else { return };
+    let Ok(mut lanes) = scheduler.lanes.try_lock() else {
+        tracing::info!("stream diagnostic: storage snapshot unavailable");
+        return;
+    };
+    let mut waiting = 0;
+    let mut running = 0;
+    let now = Instant::now();
+    let mut earliest = None;
+    for lane in lanes.lanes.values_mut() {
+        waiting += lane.reads.len();
+        running += lane.running.len();
+        if let Some(born) = lane.oldest_submission() {
+            earliest = Some(earliest.map_or(born, |t: Instant| t.min(born)));
+        }
+    }
+    drop(lanes);
+    let oldest_wait_ms = earliest.map_or(0, |t| now.saturating_duration_since(t).as_millis() as u64);
+    tracing::info!(waiting, running, oldest_wait_ms, "stream diagnostic: submitted storage reads");
 }
 
 /// A worker: runs the next read of the most deserving queue.
@@ -730,6 +760,7 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        let first_seq = self.next_seq;
         let now = Stamp::now();
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
@@ -740,6 +771,12 @@ impl Lanes {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
                 }
+            }
+        }
+        if lane.arrivals.is_some() {
+            let last = lane.reads.back().map(|read| read.0).filter(|seq| *seq >= first_seq);
+            if let (Some(batches), Some(last)) = (lane.waiting_batches(), last) {
+                batches.push_back((last, Instant::now()));
             }
         }
         lane.flush();
@@ -755,11 +792,29 @@ impl Lane {
             clock: 0,
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
+            arrivals: larp_gpu::pager::stream_diag_enabled().then(VecDeque::new),
             statuses: VecDeque::new(),
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
             closed: false,
         }
+    }
+
+    /// Trim markers for batches which no longer have any waiting read.
+    fn waiting_batches(&mut self) -> Option<&mut VecDeque<(u64, Instant)>> {
+        let batches = self.arrivals.as_mut()?;
+        if let Some(front) = self.reads.front() {
+            while batches.front().is_some_and(|(last, _)| *last < front.0) {
+                batches.pop_front();
+            }
+        } else {
+            batches.clear();
+        }
+        Some(batches)
+    }
+
+    fn oldest_submission(&mut self) -> Option<Instant> {
+        self.waiting_batches()?.front().map(|(_, born)| *born)
     }
 
     /// Requests and status entries held, submitted or not.
@@ -1532,6 +1587,38 @@ mod queue_tests {
             tag: 0,
             name: std::ptr::null(),
         }
+    }
+
+    #[test]
+    fn queue_age_tracks_the_front_batch_across_submits() {
+        let mut lanes = test_lanes(32 << 20);
+        let mut lane = Lane::new(0, 8);
+        lane.arrivals = Some(VecDeque::new());
+        lanes.lanes.insert(1, lane);
+        for count in [2, 1] {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            for _ in 0..count {
+                lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+            }
+            lanes.submit(1);
+        }
+        // Empty submissions must not extend the life of a queued batch.
+        lanes.submit(1);
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        let batches = lane.arrivals.as_mut().unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!((batches[0].0, batches[1].0), (1, 2));
+        let later = Instant::now();
+        let earlier = later - std::time::Duration::from_millis(10);
+        batches[0].1 = earlier;
+        batches[1].1 = later;
+        assert_eq!(lane.oldest_submission(), Some(earlier));
+        lane.reads.pop_front();
+        assert_eq!(lane.oldest_submission(), Some(earlier));
+        lane.reads.pop_front();
+        assert_eq!(lane.oldest_submission(), Some(later));
+        lane.reads.pop_front();
+        assert_eq!(lane.oldest_submission(), None);
     }
 
     #[test]
