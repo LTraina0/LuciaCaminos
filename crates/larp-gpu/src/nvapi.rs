@@ -7,8 +7,7 @@
 //! independent CPU-visible VRAM path for those NVIDIA configurations.
 //!
 //! Opt-in via the F10 menu (`nvapi_cvv = on` in `settings.ini`, takes effect on next start) or
-//! `LARP_CVV=1` (off by default; when off, `nvapi64.dll` is not loaded and default behaviour is
-//! unchanged).
+//! `LARP_CVV=1` (off by default; when off, the CVV entry points are not requested).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -114,21 +113,11 @@ fn api() -> Option<&'static NvApi> {
         // wide literal; `GetProcAddress` with a NUL-terminated ASCII literal. Function pointers are
         // checked for null before transmuting to the exact signatures published in `nvapi.h`.
         unsafe {
-            let dll = LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-            let qi_raw = GetProcAddress(dll, PCSTR::from_raw(c"nvapi_QueryInterface".as_ptr().cast()))?;
-            let qi = std::mem::transmute::<unsafe extern "system" fn() -> isize, QueryInterfaceFn>(qi_raw);
-
-            let init_raw = qi(ID_INITIALIZE);
+            let qi = driver()?;
             let query_raw = qi(ID_QUERY_CPU_VISIBLE_VIDMEM);
             let heap2_raw = qi(ID_CREATE_HEAP2);
-            if init_raw.is_null() || query_raw.is_null() || heap2_raw.is_null() {
+            if query_raw.is_null() || heap2_raw.is_null() {
                 tracing::warn!("nvapi64.dll is missing required CVV entry points");
-                return None;
-            }
-            let init = std::mem::transmute::<*mut c_void, InitializeFn>(init_raw);
-            let init_status = init();
-            if init_status != 0 {
-                tracing::warn!(status = init_status, "NvAPI_Initialize failed");
                 return None;
             }
             Some(NvApi {
@@ -138,6 +127,61 @@ fn api() -> Option<&'static NvApi> {
         }
     })
     .as_ref()
+}
+
+/// Raw NV_GET_VRR_INFO_V1 status for a particular GDI output, including hybrid
+/// topologies where the rendering adapter does not own the scanned-out display.
+pub(crate) fn display_vrr(device: &std::ffi::CStr) -> Option<u32> {
+    type DisplayId = unsafe extern "C" fn(*const i8, *mut u32) -> i32;
+    type VrrInfo = unsafe extern "C" fn(u32, *mut [u32; 6]) -> i32;
+    static DISPLAY: OnceLock<Option<(DisplayId, VrrInfo)>> = OnceLock::new();
+    let &(id_for_name, info_for_id) = DISPLAY
+        .get_or_init(|| {
+            // SAFETY: system DLL, exact signatures/IDs from nvapi.h/nvapi_interface.h.
+            unsafe {
+                let query = driver()?;
+                let id = query(0xae45_7190);
+                let info = query(0xdf8f_da57);
+                if id.is_null() || info.is_null() {
+                    return None;
+                }
+                Some((
+                    std::mem::transmute::<*mut c_void, DisplayId>(id),
+                    std::mem::transmute::<*mut c_void, VrrInfo>(info),
+                ))
+            }
+        })
+        .as_ref()?;
+    let mut id = 0;
+    // V1 is a version word, a bitfield word and four reserved words.
+    let mut info = [0x0001_0018, 0, 0, 0, 0, 0];
+    // SAFETY: input name is terminated; output pointers are writable for the documented size.
+    unsafe {
+        if id_for_name(device.as_ptr(), &mut id) == 0 && info_for_id(id, &mut info) == 0 {
+            return Some(info[1]);
+        }
+    }
+    None
+}
+
+fn driver() -> Option<QueryInterfaceFn> {
+    static DRIVER: OnceLock<Option<QueryInterfaceFn>> = OnceLock::new();
+    *DRIVER.get_or_init(|| {
+        // SAFETY: load the system DLL once and keep it loaded with its resolved functions.
+        unsafe {
+            let dll = LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let export = GetProcAddress(dll, PCSTR::from_raw(c"nvapi_QueryInterface".as_ptr().cast()))?;
+            let query = std::mem::transmute::<unsafe extern "system" fn() -> isize, QueryInterfaceFn>(export);
+            let init = query(ID_INITIALIZE);
+            if init.is_null() { return None; }
+            let status = std::mem::transmute::<*mut c_void, InitializeFn>(init)();
+            if status != 0 {
+                tracing::warn!(status, "NvAPI_Initialize failed");
+                return None;
+            }
+            Some(query)
+        }
+    })
 }
 
 /// Align a requested byte size up to D3D12's 64 KiB placement alignment (at least one alignment unit).

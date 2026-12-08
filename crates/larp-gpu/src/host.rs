@@ -14275,6 +14275,7 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    policy: crate::present_policy::Policy,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -16943,7 +16944,12 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let (interval, flags) = if streamline {
+                    (0, present_flags())
+                } else {
+                    p.policy.parameters(p.hwnd, (p.width, p.height), TEARING.load(Ordering::Relaxed))
+                };
+                presented(p.swap_chain.Present(interval, flags));
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -16988,31 +16994,8 @@ impl Host {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-                }
-                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-                const PER_MONITOR: isize = -4;
-                // The monitor in its own pixels, as the swap chain's are, whatever
-                // the process declared of itself (one that declared nothing is told
-                // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-                if was != 0 {
-                    SetThreadDpiAwarenessContext(was);
-                }
-                if known {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    width > mw || height > mh
-                } else {
-                    false
-                }
-            };
+            let oversized = crate::present_policy::monitor_info(crate::present_policy::output(hwnd))
+                .as_ref().map(crate::present_policy::extent).is_some_and(|(w,h)| width > w || height > h);
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
             TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -17098,6 +17081,7 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                policy: crate::present_policy::Policy::new(!on_wine() && self.is_discrete_nvidia(), no_tearing),
                 width,
                 height,
                 format,
