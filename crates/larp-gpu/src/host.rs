@@ -14260,7 +14260,19 @@ fn buffers() -> u32 {
 /// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// The physical size of the buffers used by the shown window. The window thread
+// compares them with its current monitor when changing borderless placement.
+static BUFFER_EXTENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn publish_buffer_extent(width: u32, height: u32) {
+    BUFFER_EXTENT.store(u64::from(width) << 32 | u64::from(height), Ordering::Release);
+}
+
+/// DXGI forbids changing ALLOW_TEARING with ResizeBuffers. Recreate only when
+/// the immutable flag must change and the monitor dimensions are known.
+fn replace_for_extent(available: bool, chain_tears: bool, oversized: Option<bool>) -> bool {
+    oversized.is_some_and(|large| (available && !large) != chain_tears)
+}
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
@@ -14276,6 +14288,8 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     policy: crate::present_policy::Policy,
+    native_monitor_policy: bool,
+    tearing_available: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -16753,66 +16767,7 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        // The window the swap chain was made for can be destroyed after it
-        // (#1325: the title's first window went at frame 3 and another took
-        // its place). Presents to a dead window show nothing, so the visible
-        // one stayed white: make the swap chain again for the current window.
-        if let Some(p) = presenter.as_ref()
-            && !window_alive(p.hwnd)
-        {
-            tracing::warn!(
-                hwnd = format_args!("{:p}", p.hwnd.0),
-                frame,
-                "swap chain: its window was destroyed; making it again for the title's current window"
-            );
-            // As before a resize: nothing of ours still holds a back buffer.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
-            // Not the window shown in any more: until a swap chain is made
-            // for another, the helpers that read it find none.
-            SHOWN_IN.store(0, Ordering::Release);
-            *presenter = None;
-        }
-        if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    tracing::warn!(error = %e, "swap chain: not made");
-                    return None;
-                }
-            };
-        }
-        let p = presenter.as_mut()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
-            // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
-            // SAFETY: no back buffer is held; every submission was waited for.
-            let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
-            };
-            match resized {
-                Ok(()) => {
-                    (p.width, p.height, p.format) = (width, height, format);
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
-                    tracing::info!(
-                        width,
-                        height,
-                        format = format.0,
-                        frame,
-                        "swap chain: buffers made again for another size or format"
-                    );
-                    self.log_video_memory("right after the swap chain's buffers were made again");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain: not resized");
-                    return None;
-                }
-            }
-        }
+        let p = self.prepare_presenter(&mut presenter, width, height, format, frame)?;
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
@@ -16947,7 +16902,7 @@ impl Host {
                 let (interval, flags) = if streamline {
                     (0, present_flags())
                 } else {
-                    p.policy.parameters(p.hwnd, (p.width, p.height), TEARING.load(Ordering::Relaxed))
+                    p.policy.parameters((p.width, p.height), TEARING.load(Ordering::Relaxed))
                 };
                 presented(p.swap_chain.Present(interval, flags));
                 if streamline {
@@ -16965,13 +16920,98 @@ impl Host {
         }
     }
 
+    fn prepare_presenter<'a>(
+        &self,
+        presenter: &'a mut Option<Presenter>,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        frame: u64,
+    ) -> Option<&'a mut Presenter> {
+        // The window the swap chain was made for can be destroyed after it
+        // (#1325: the title's first window went at frame 3 and another took
+        // its place). Presents to a dead window show nothing, so the visible
+        // one stayed white: make the swap chain again for the current window.
+        if let Some(p) = presenter.as_mut() {
+            let replace = if !window_alive(p.hwnd) {
+                tracing::warn!(
+                    hwnd = format_args!("{:p}", p.hwnd.0),
+                    frame,
+                    "swap chain: its window was destroyed; making it again for the title's current window"
+                );
+                SHOWN_IN.store(0, Ordering::Release);
+                true
+            } else if !crate::slfg::live() && crate::dlssfg::generated_each() == 0 {
+                p.policy.refresh(p.hwnd, (p.width, p.height) != (width, height));
+                p.native_monitor_policy && replace_for_extent(
+                    p.tearing_available, TEARING.load(Ordering::Relaxed), p.policy.oversized((width, height)),
+                )
+            } else {
+                false
+            };
+            if replace {
+                // Release queued lists and the FG helpers' back buffers before
+                // replacing a flip chain. A live HWND keeps its window mode.
+                settle_now(WHY_SYNC);
+                crate::dlssfg::before_resize();
+                crate::slfg::resizing();
+                *presenter = None;
+            }
+        }
+        if presenter.is_none() {
+            *presenter = match self.presenter(width, height, format) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(error = %e, "swap chain: not made");
+                    return None;
+                }
+            };
+        }
+        let p = presenter.as_mut()?;
+        if (p.width, p.height, p.format) != (width, height, format) {
+            // Presents sent ahead hold back buffers until they have run.
+            settle_now(WHY_SYNC);
+            crate::dlssfg::before_resize();
+            crate::slfg::resizing();
+            // SAFETY: no back buffer is held; every submission was waited for.
+            let resized = unsafe {
+                p.swap_chain
+                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+            };
+            match resized {
+                Ok(()) => {
+                    (p.width, p.height, p.format) = (width, height, format);
+                    publish_buffer_extent(width, height);
+                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    tracing::info!(
+                        width,
+                        height,
+                        format = format.0,
+                        frame,
+                        "swap chain: buffers made again for another size or format"
+                    );
+                    self.log_video_memory("right after the swap chain's buffers were made again");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    return None;
+                }
+            }
+        }
+        Some(p)
+    }
+
     fn presenter(
         &self,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
-        let hwnd = match title_window() {
+        // Keep the same live window across geometry changes, including a retry
+        // after failed creation. Startup mode belongs to the HWND, not the chain.
+        let previous = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+        let same_window = !previous.0.is_null() && window_alive(previous);
+        let hwnd = match if same_window { Some(previous) } else { title_window() } {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
@@ -16994,10 +17034,12 @@ impl Host {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = crate::present_policy::monitor_info(crate::present_policy::output(hwnd))
-                .as_ref().map(crate::present_policy::extent).is_some_and(|(w,h)| width > w || height > h);
-            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            let native_monitor_policy = !on_wine() && self.is_discrete_nvidia();
+            let mut policy = crate::present_policy::Policy::new(native_monitor_policy, no_tearing);
+            policy.refresh(hwnd, true);
+            let tearing_available = !no_tearing && asked.is_ok() && tearing.as_bool();
+            let oversized = policy.oversized((width, height)) == Some(true);
+            TEARING.store(tearing_available && !oversized, Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -17045,7 +17087,13 @@ impl Host {
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
+            publish_buffer_extent(width, height);
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            if same_window {
+                // Only a window that is already borderless may need its one-pixel
+                // DSC guard adjusted. Preserve its saved placement and focus.
+                let _ = PostMessageW(Some(hwnd), WM_APP_REFIT_BORDERLESS, WPARAM(0), LPARAM(0));
+            }
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
@@ -17055,7 +17103,7 @@ impl Host {
                 .trim()
                 .to_ascii_lowercase();
             match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
+                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" if !same_window => {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),
                         WM_APP_BORDERLESS,
@@ -17081,7 +17129,9 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
-                policy: crate::present_policy::Policy::new(!on_wine() && self.is_discrete_nvidia(), no_tearing),
+                policy,
+                native_monitor_policy,
+                tearing_available,
                 width,
                 height,
                 format,
@@ -17092,6 +17142,120 @@ impl Host {
             })
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn verify_chain_extent_transitions(hwnd: HWND, monitor_size: (u32, u32)) {
+    let host = host().expect("native D3D12 host");
+    let mut presenter = None;
+    let before = SHOWN_IN.swap(hwnd.0 as usize, Ordering::AcqRel);
+    assert_eq!(before, 0, "run the desktop test in its own test process");
+
+    for (index, (width, large)) in [(monitor_size.0 + 1, true), (64, false), (monitor_size.0 + 1, true)].into_iter().enumerate() {
+        let p = host.prepare_presenter(&mut presenter, width, 64, DXGI_FORMAT_R8G8B8A8_UNORM, index as u64).expect("production presenter");
+        assert!(p.native_monitor_policy && p.tearing_available);
+        assert_eq!(p.hwnd, hwnd);
+        // Get the descriptor from DXGI, independently of the host's cached flag.
+        let desc = unsafe { p.swap_chain.GetDesc1() }.unwrap();
+        assert_eq!((desc.Width, desc.Height), (width, 64));
+        let can_tear = desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 != 0;
+        assert_eq!(can_tear, !large);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while !p.policy.reported() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            p.policy.refresh(hwnd, false);
+        }
+        let (interval, flags) = p.policy.parameters((width, 64), can_tear);
+        if large { assert_eq!((interval, flags), (1, DXGI_PRESENT(0))); }
+        let swap_address = p.swap_chain.as_raw();
+        let hr = unsafe { p.swap_chain.Present(interval, flags) };
+        hr.ok().unwrap();
+        let still = host.prepare_presenter(&mut presenter, width, 64, DXGI_FORMAT_R8G8B8A8_UNORM, index as u64).unwrap();
+        assert_eq!(still.swap_chain.as_raw(), swap_address, "unchanged geometry must reuse the chain");
+        // This hidden STATIC window does not route private Larp messages. Dispatch
+        // only the messages that the production presenter actually posted to it.
+        let mut msg = MSG::default();
+        unsafe {
+            assert!(!PeekMessageW(&mut msg, Some(hwnd), WM_APP_BORDERLESS, WM_APP_BORDERLESS, PM_REMOVE).as_bool(),
+                "recreating a chain must preserve the user's window mode");
+            while PeekMessageW(&mut msg, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE).as_bool() {
+                assert!(alt_enter(hwnd.0, msg.message, 0, 0));
+            }
+        }
+        if index == 0 {
+            assert!(WINDOWED.lock().unwrap().is_none());
+            assert!(alt_enter(hwnd.0, WM_APP_BORDERLESS, 0, 0));
+        }
+        let mut actual = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut actual) }.unwrap();
+        let monitor = crate::present_policy::output(hwnd);
+        let mut m = windows::Win32::Graphics::Gdi::MONITORINFO::default();
+        m.cbSize = size_of_val(&m) as u32;
+        assert!(unsafe { windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut m) }.as_bool());
+        let trim = (m.rcMonitor.bottom - m.rcMonitor.top) - (actual.bottom - actual.top);
+        assert_eq!(trim, i32::from(large), "DSC borderless geometry");
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        println!("native chain {:?} step={index} buffers={}x64 chain_flags={:#x} present=({interval},{:#x}) hr={:#x} borderless_trim={trim} stable=true",
+            monitor_size, width, desc.Flags, flags.0, hr.0);
+    }
+    // GetWindowPlacement on a never-shown STATIC can report SW_SHOWNORMAL.
+    // Restore the actually hidden fixture without activating it between outputs.
+    WINDOWED.lock().unwrap().as_mut().unwrap().placement.showCmd = SW_HIDE.0 as u32;
+    assert!(alt_enter(hwnd.0, WM_APP_WINDOWED, 0, 0));
+    assert!(WINDOWED.lock().unwrap().is_none());
+    assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+    drop(presenter);
+    SHOWN_IN.store(before, Ordering::Release);
+}
+
+/// A fixed-width back buffer that fits only one monitor exercises monitor
+/// changes independently of ResizeBuffers or a borderless toggle.
+#[cfg(test)]
+pub(super) fn verify_chain_monitor_moves(
+    hwnd: HWND,
+    outputs: &[(windows::Win32::Graphics::Gdi::HMONITOR, RECT)],
+) {
+    use crate::present_policy::{extent, monitor_info, output};
+    let mut screens = outputs.to_vec();
+    screens.sort_by_key(|(monitor, _)| extent(&monitor_info(*monitor).unwrap()).0);
+    let small = screens.first().unwrap();
+    let large = screens.last().unwrap();
+    let width = extent(&monitor_info(small.0).unwrap()).0 + 1;
+    if extent(&monitor_info(large.0).unwrap()).0 < width {
+        return;
+    }
+    let host = host().unwrap();
+    let mut presenter = None;
+    let before = SHOWN_IN.swap(hwnd.0 as usize, Ordering::AcqRel);
+    assert_eq!(before, 0);
+    for (index, ((monitor, r), oversized)) in [(small, true), (large, false), (small, true)].into_iter().enumerate() {
+        unsafe {
+            SetWindowPos(hwnd, None, (r.left + r.right) / 2, (r.top + r.bottom) / 2, 64, 64,
+                SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+        }
+        assert_eq!(output(hwnd), *monitor);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        loop {
+            let p = host.prepare_presenter(&mut presenter, width, 64, DXGI_FORMAT_R8G8B8A8_UNORM, index as u64).unwrap();
+            let desc = unsafe { p.swap_chain.GetDesc1() }.unwrap();
+            assert_eq!(desc.Width, width);
+            let can_tear = desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 != 0;
+            if can_tear != oversized && p.policy.reported() {
+                let (interval, flags) = p.policy.parameters((width, 64), can_tear);
+                let hr = unsafe { p.swap_chain.Present(interval, flags) };
+                hr.ok().unwrap();
+                assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+                println!("moving fixed-width={width} step={index} oversized={oversized} chain_flags={:#x} present=({interval},{:#x}) hr={:#x}",
+                    desc.Flags, flags.0, hr.0);
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "monitor move did not update the live swap chain");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    drop(presenter);
+    SHOWN_IN.store(before, Ordering::Release);
 }
 
 /// A visible top-level window of this process: the one the title made, if
@@ -17995,6 +18159,7 @@ extern "system" fn window_proc(
 /// Private message posted from the render thread to switch `hwnd` to
 /// borderless fullscreen safely on its own Win32 message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
+const WM_APP_REFIT_BORDERLESS: u32 = 0x8000 + 0x52;
 
 /// What the layer does after Alt+Enter switched the shown window, given
 /// whether it is now borderless (`larp-hle`'s settings keep the mode, so the
@@ -18031,6 +18196,10 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == WM_APP_REFIT_BORDERLESS && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        refit_borderless(HWND(hwnd));
+        return true;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
@@ -18142,6 +18311,53 @@ impl Borderless {
     }
 }
 
+fn borderless_short(hwnd: HWND) -> bool {
+    let buffers = BUFFER_EXTENT.load(Ordering::Acquire);
+    let oversized = crate::present_policy::monitor_info(crate::present_policy::output(hwnd))
+        .as_ref().map(crate::present_policy::extent)
+        .is_some_and(|(w, h)| (buffers >> 32) as u32 > w || buffers as u32 > h);
+    let env_on = |name: &str| std::env::var(name).ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+    Borderless {
+        exact: env_on("LARP_BORDERLESS_EXACT"),
+        composed: oversized || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"),
+        wine: on_wine(),
+    }.stays_short()
+}
+
+fn place_borderless(hwnd: HWND, m: RECT, short: bool, refit: bool) {
+    // SAFETY: called on the window thread. Resizing a chain must not steal focus.
+    unsafe {
+        let after = if short && (!refit || GetForegroundWindow() == hwnd) {
+            HWND_TOPMOST
+        } else if refit {
+            HWND_NOTOPMOST
+        } else {
+            HWND_TOP
+        };
+        let mut flags = SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
+        if refit { flags |= SWP_NOACTIVATE; }
+        let _ = SetWindowPos(hwnd, Some(after), m.left, m.top, m.right - m.left,
+            (m.bottom - m.top).saturating_sub(i32::from(short)), flags);
+    }
+}
+
+fn refit_borderless(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let monitor = crate::present_policy::output(hwnd);
+    // Same window-coordinate context as switch_borderless; size eligibility uses physical pixels.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() { return; }
+    let short = borderless_short(hwnd);
+    {
+        let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(was) = windowed.as_mut().filter(|w| w.hwnd == hwnd.0 as usize) else { return; };
+        if was.topmost == short { return; }
+        was.topmost = short;
+    }
+    place_borderless(hwnd, info.rcMonitor, short, true);
+}
+
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
@@ -18185,38 +18401,8 @@ fn switch_borderless(hwnd: HWND) {
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LARP_BORDERLESS_EXACT=1.
         // Never under Wine, where the trim stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
-        let env_on = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-        };
-        let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
-            || env_on("LARP_NO_TEARING")
-            || env_on("LARP_BORDERLESS_COMPOSED");
-        let short = Borderless {
-            exact: env_on("LARP_BORDERLESS_EXACT"),
-            composed,
-            wine: on_wine(),
-        }
-        .stays_short();
-        let borderless_h = if short {
-            (m.bottom - m.top).saturating_sub(1)
-        } else {
-            m.bottom - m.top
-        };
-        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
-        // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
-        // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
-        let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
-        let _ = SetWindowPos(
-            hwnd,
-            Some(z_after),
-            m.left,
-            m.top,
-            m.right - m.left,
-            borderless_h,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-        );
+        let short = borderless_short(hwnd);
+        place_borderless(hwnd, m, short, false);
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
             hwnd: hwnd.0 as usize,
             style,
@@ -18239,6 +18425,18 @@ mod alt_enter_tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use super::{WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
+
+    #[test]
+    fn changes_chain_flags_only_at_a_known_size_boundary() {
+        use super::replace_for_extent;
+        assert!(!replace_for_extent(true, false, Some(true)));
+        assert!(replace_for_extent(true, false, Some(false)));
+        assert!(!replace_for_extent(true, true, Some(false)));
+        assert!(replace_for_extent(true, true, Some(true)));
+        assert!(!replace_for_extent(false, false, Some(false)));
+        assert!(!replace_for_extent(true, false, None));
+        assert!(!replace_for_extent(true, true, None));
+    }
 
     /// What the callback was last given: 0 nothing, 1 windowed, 2 borderless.
     static GIVEN: AtomicU8 = AtomicU8::new(0);

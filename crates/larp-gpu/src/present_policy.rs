@@ -105,6 +105,7 @@ pub(super) struct Policy {
     monitor: Option<usize>,
     vrr: Vrr,
     size: Option<(u32, u32)>,
+    last_parameters: Option<(u32, DXGI_PRESENT)>,
     check_window: Instant,
     check_driver: Instant,
 }
@@ -134,26 +135,22 @@ impl Policy {
             monitor: None,
             vrr: Vrr::Unknown,
             size: None,
+            last_parameters: None,
             check_window: now,
             check_driver: now,
         }
     }
 
-    pub(super) fn parameters(
-        &mut self,
-        hwnd: HWND,
-        size: (u32, u32),
-        can_tear: bool,
-    ) -> (u32, DXGI_PRESENT) {
+    pub(super) fn refresh(&mut self, hwnd: HWND, buffer_changed: bool) {
         let now = Instant::now();
-        if now >= self.check_window {
+        if buffer_changed || now >= self.check_window {
             self.check_window = now + Duration::from_millis(250);
             let monitor = output(hwnd);
             let key = monitor.0 as usize;
             let changed = self.monitor != Some(key);
+            let info = monitor_info(monitor);
+            self.size = info.as_ref().map(extent);
             if changed || now >= self.check_driver {
-                let info = monitor_info(monitor);
-                self.size = info.as_ref().map(extent);
                 let device = info.as_ref().map(|i| {
                     // SAFETY: GetMonitorInfoA terminated the name in this local buffer.
                     unsafe { CStr::from_ptr(i.szDevice.as_ptr()) }
@@ -179,28 +176,29 @@ impl Policy {
                 for (which, state) in probe.answers.try_iter() {
                     if which == key && self.vrr != state {
                         self.vrr = state;
-                        let (interval, flags) = select_interval(
-                            self.manual,
-                            state,
-                            can_tear,
-                            self.size.is_some_and(|(w, h)| size.0 > w || size.1 > h),
-                        );
-                        tracing::info!(
-                            ?state,
-                            interval,
-                            flags = flags.0,
-                            "presentation policy for window output"
-                        );
+                        tracing::info!(?state, "presentation policy for window output");
                     }
                 }
             }
         }
-        select_interval(
-            self.manual,
-            self.vrr,
-            can_tear,
-            self.size.is_some_and(|(w, h)| size.0 > w || size.1 > h),
-        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn reported(&self) -> bool {
+        !matches!(self.vrr, Vrr::Pending | Vrr::Unknown)
+    }
+
+    pub(super) fn oversized(&self, size: (u32, u32)) -> Option<bool> {
+        self.size.map(|(w, h)| size.0 > w || size.1 > h)
+    }
+
+    pub(super) fn parameters(&mut self, size: (u32, u32), can_tear: bool) -> (u32, DXGI_PRESENT) {
+        let answer = select_interval(self.manual, self.vrr, can_tear, self.oversized(size) == Some(true));
+        if self.last_parameters != Some(answer) {
+            tracing::info!(interval = answer.0, flags = answer.1.0, ?size, vrr = ?self.vrr, "native present parameters");
+            self.last_parameters = Some(answer);
+        }
+        answer
     }
 }
 
@@ -337,7 +335,8 @@ mod tests {
                 assert_eq!(output(hwnd), monitor);
                 let until = Instant::now() + Duration::from_secs(12);
                 let (interval, flags) = loop {
-                    let values = policy.parameters(hwnd, (64, 64), true);
+                    policy.refresh(hwnd, false);
+                    let values = policy.parameters((64, 64), true);
                     if policy.monitor == Some(monitor.0 as usize) && policy.vrr != Vrr::Pending {
                         break values;
                     }
@@ -359,6 +358,13 @@ mod tests {
                 );
             }
             drop(swap);
+            for &(monitor, rect) in &outputs {
+                SetWindowPos(hwnd, None, (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2, 64, 64,
+                    SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+                assert_eq!(output(hwnd), monitor);
+                crate::host::verify_chain_extent_transitions(hwnd, extent(&monitor_info(monitor).unwrap()));
+            }
+            crate::host::verify_chain_monitor_moves(hwnd, &outputs);
             DestroyWindow(hwnd).unwrap();
         }
     }
