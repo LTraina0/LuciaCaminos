@@ -103,6 +103,52 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Let a spatial output object consume an exact fit from its PCM ring.
+pub fn audio_spatial_exact_fit(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    const SITES: [usize; 2] = [0x43ae044, 0x43ae496];
+    const ORIGINAL: [u8; 20] = [
+        0x44, 0x8b, 0x44, 0x24, 0x24, // mov r8d, [rsp+24h]: frame count
+        0x89, 0xc0, // mov eax, eax (the prior mov eax, [rax+8] already zero-extends)
+        0x4a, 0x8d, 0x0c, 0x85, 0x00, 0x00, 0x00, 0x00, // lea rcx, [r8*4]
+        0x48, 0x39, 0xc1, // cmp rcx, rax: requested vs. ready bytes
+        0x73, 0x14, // jae skip
+    ];
+    const EXACT_FIT: [u8; 20] = [
+        0x44, 0x8b, 0x44, 0x24, 0x24, // mov r8d, [rsp+24h]
+        0x4a, 0x8d, 0x0c, 0x85, 0x00, 0x00, 0x00, 0x00, // lea rcx, [r8*4]
+        0xe3, 0x19, // jrcxz skip: no PCM to submit in an empty update
+        0x48, 0x39, 0xc1, // cmp rcx, rax
+        0x77, 0x14, // ja skip: an equal, positive request can drain the ring
+    ];
+
+    for rva in SITES {
+        // SAFETY: the full hash selects these mapped instruction ranges.
+        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, ORIGINAL.len()) };
+        if found != ORIGINAL {
+            tracing::warn!("hook: spatial audio exact fit at title+{rva:#x} has unexpected instructions");
+            return;
+        }
+    }
+
+    for (index, rva) in SITES.into_iter().enumerate() {
+        // SAFETY: both original sequences were verified, and the title has not started.
+        if let Err(error) = unsafe { larp_loader::patch(base + rva, &ORIGINAL, &EXACT_FIT) } {
+            tracing::warn!("hook: spatial audio exact fit at title+{rva:#x} could not be applied: {error}");
+            if index != 0 {
+                // SAFETY: the first site was patched above and the title still has not started.
+                if let Err(error) = unsafe { larp_loader::patch(base + SITES[0], &EXACT_FIT, &ORIGINAL) } {
+                    tracing::warn!("hook: spatial audio exact fit could not restore the first site: {error}");
+                }
+            }
+            return;
+        }
+    }
+    tracing::info!("hook: spatial audio can drain a full output block when the ring has exactly enough PCM");
+}
+
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
 /// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
