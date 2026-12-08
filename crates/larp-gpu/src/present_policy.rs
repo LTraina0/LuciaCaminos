@@ -143,11 +143,11 @@ impl Policy {
 
     pub(super) fn refresh(&mut self, hwnd: HWND, buffer_changed: bool) {
         let now = Instant::now();
-        if buffer_changed || now >= self.check_window {
+        let monitor = output(hwnd);
+        let key = monitor.0 as usize;
+        let changed = self.monitor != Some(key);
+        if changed || buffer_changed || now >= self.check_window {
             self.check_window = now + Duration::from_millis(250);
-            let monitor = output(hwnd);
-            let key = monitor.0 as usize;
-            let changed = self.monitor != Some(key);
             let info = monitor_info(monitor);
             self.size = info.as_ref().map(extent);
             if changed || now >= self.check_driver {
@@ -205,6 +205,24 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn moving_to_another_output_invalidates_policy_before_next_refresh_tick() {
+        // Model a known previous output and move to the live desktop's monitor
+        // without a buffer resize or waiting for the periodic metadata check.
+        let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
+        let monitor = output(hwnd).0 as usize;
+        assert_ne!(monitor, 0);
+        let mut policy = Policy::new(false, false);
+        policy.monitor = Some(usize::MAX);
+        policy.vrr = Vrr::Intel(true);
+        policy.check_window = Instant::now() + Duration::from_secs(60);
+
+        policy.refresh(hwnd, false);
+
+        assert_eq!(policy.monitor, Some(monitor));
+        assert_ne!(policy.vrr, Vrr::Intel(true));
+    }
+
     #[test]
     fn output_changes_and_overrides_never_pair_tearing_with_vsync() {
         let sync = (1, DXGI_PRESENT(0));
