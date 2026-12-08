@@ -239,6 +239,16 @@ mod tests {
     #[test]
     #[ignore = "requires two active outputs, a native D3D12 adapter and an interactive Windows desktop"]
     fn follow_hidden_window_across_outputs() {
+        verify_hidden_window(true);
+    }
+
+    #[test]
+    #[ignore = "requires one active output, a native D3D12 adapter and an interactive Windows desktop"]
+    fn present_hidden_window_on_single_output() {
+        verify_hidden_window(false);
+    }
+
+    fn verify_hidden_window(across_outputs: bool) {
         use windows::Win32::Foundation::{LPARAM, RECT};
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::*;
@@ -270,10 +280,11 @@ mod tests {
                 )
                 .as_bool()
             );
-            assert!(
-                outputs.len() >= 2,
-                "connect two outputs before this manual smoke test"
-            );
+            if across_outputs {
+                assert!(outputs.len() >= 2, "connect two outputs before the monitor-move test");
+            } else {
+                assert_eq!(outputs.len(), 1, "enable exactly one output for the single-output test");
+            }
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("STATIC"),
@@ -289,6 +300,7 @@ mod tests {
                 None,
             )
             .unwrap();
+            assert!(!IsWindowVisible(hwnd).as_bool());
             let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let adapter: IDXGIAdapter1 = factory
                 .EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
@@ -321,7 +333,8 @@ mod tests {
                 policy.manual.is_none(),
                 "clear overrides before the hardware test"
             );
-            for &(monitor, rect) in outputs.iter().chain(outputs.first()) {
+            let return_output = outputs.first().filter(|_| across_outputs);
+            for &(monitor, rect) in outputs.iter().chain(return_output) {
                 SetWindowPos(
                     hwnd,
                     None,
@@ -350,7 +363,8 @@ mod tests {
                     "{name:?}: {:?}, interval={interval}, flags={:#x}, Present={:#x}",
                     policy.vrr, flags.0, result.0
                 );
-                result.ok().unwrap();
+                assert_eq!(result, windows::Win32::Foundation::S_OK);
+                assert!(!IsWindowVisible(hwnd).as_bool());
                 assert_ne!(
                     policy.vrr,
                     Vrr::Unknown,
@@ -364,7 +378,10 @@ mod tests {
                 assert_eq!(output(hwnd), monitor);
                 crate::host::verify_chain_extent_transitions(hwnd, extent(&monitor_info(monitor).unwrap()));
             }
-            crate::host::verify_chain_monitor_moves(hwnd, &outputs);
+            if across_outputs {
+                crate::host::verify_chain_monitor_moves(hwnd, &outputs);
+            }
+            assert!(!IsWindowVisible(hwnd).as_bool());
             DestroyWindow(hwnd).unwrap();
         }
     }
