@@ -12,7 +12,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -184,15 +184,61 @@ struct Inner {
 struct Control {
     /// Commands enqueued and not yet dequeued, per stream.
     queued: Vec<u32>,
-    /// Completed results ready to dequeue, in command order.
-    ready: VecDeque<ApuResult>,
-    /// Out-of-order completions waiting for an earlier ticket to finish.
-    reorder: BTreeMap<u64, ApuResult>,
-    /// Next ticket expected to publish into `ready`.
-    next_publish: u64,
+    results: Results,
     /// Total commands enqueued (monotonic ticket counter).
     commands: u64,
-    dequeued: u32,
+}
+
+/// The outstanding tickets form a consecutive range: no ticket can be
+/// dequeued before an earlier ticket, and each stream admits at most
+/// `per_stream` commands at a time. A slot for every possible outstanding
+/// command replaces per-completion allocation under the mixer lock.
+struct Results {
+    slots: Vec<Option<ApuResult>>,
+    head: usize,
+    ready: usize,
+    dequeued: u64,
+}
+
+impl Results {
+    fn new(capacity: usize) -> Self {
+        Self { slots: vec![None; capacity], head: 0, ready: 0, dequeued: 0 }
+    }
+
+    fn index(&self, offset: usize) -> usize {
+        let at = self.head + offset;
+        if at < self.slots.len() { at } else { at - self.slots.len() }
+    }
+
+    fn publish(&mut self, ticket: u64, result: ApuResult) -> bool {
+        let offset = ticket.wrapping_sub(self.dequeued) as usize;
+        debug_assert!(offset < self.slots.len());
+        let at = self.index(offset);
+        debug_assert!(self.slots[at].is_none());
+        self.slots[at] = Some(result);
+        if offset != self.ready {
+            return false;
+        }
+
+        let mut signal = false;
+        while self.ready < self.slots.len() {
+            let Some(result) = &self.slots[self.index(self.ready)] else { break };
+            signal |= result.id.options & SIGNAL != 0;
+            self.ready += 1;
+        }
+        signal
+    }
+
+    fn pop(&mut self) -> Option<ApuResult> {
+        if self.ready == 0 {
+            return None;
+        }
+        let result = self.slots[self.head].take();
+        self.head = self.index(1);
+        self.ready -= 1;
+        self.dequeued = self.dequeued.wrapping_add(1);
+        result
+    }
 }
 
 struct StreamSlot {
@@ -209,9 +255,23 @@ struct StreamQueue {
 }
 
 struct Sched {
-    ready_streams: VecDeque<usize>,
+    ready_streams: VecDeque<(u64, usize)>,
     idle_workers: usize,
     shutdown: bool,
+}
+
+impl Sched {
+    fn ready(&mut self, ticket: u64, stream: usize) {
+        // Only outstanding tickets can be here, so their maximum distance
+        // is bounded by the command capacity, including across ticket wrap.
+        let earlier = |other: u64| (other.wrapping_sub(ticket) as i64) < 0;
+        if self.ready_streams.back().is_none_or(|&(other, _)| earlier(other)) {
+            self.ready_streams.push_back((ticket, stream));
+        } else {
+            let at = self.ready_streams.partition_point(|&(other, _)| earlier(other));
+            self.ready_streams.insert(at, (ticket, stream));
+        }
+    }
 }
 
 enum WorkCmd {
@@ -335,7 +395,7 @@ fn apu_worker(inner: Arc<Inner>) {
         let stream_idx = {
             let mut sched = lock_mutex(&inner.sched);
             loop {
-                if let Some(idx) = sched.ready_streams.pop_front() {
+                if let Some((_, idx)) = sched.ready_streams.pop_front() {
                     break idx;
                 }
                 if sched.shutdown {
@@ -371,20 +431,19 @@ fn apu_worker(inner: Arc<Inner>) {
         let result = execute_work_item_catching_panic(&inner, slot, stream_idx, &item, &mut pcm_scratch);
         publish_result(&inner, item.ticket, result);
 
-        // If this stream has more queued items, re-queue at the back of the
-        // scheduler for round-robin fairness across streams; otherwise mark idle.
-        let requeue = {
+        // Results must publish in ticket order. A stream's next eligible
+        // command must not wait behind tickets it is preventing from publishing.
+        let next = {
             let mut q = lock_mutex(&slot.queue);
-            if q.pending.is_empty() {
+            let next = q.pending.front().map(|item| item.ticket);
+            if next.is_none() {
                 q.running = false;
-                false
-            } else {
-                true
             }
+            next
         };
-        if requeue {
+        if let Some(ticket) = next {
             let mut sched = lock_mutex(&inner.sched);
-            sched.ready_streams.push_back(stream_idx);
+            sched.ready(ticket, stream_idx);
             if sched.idle_workers > 0 {
                 inner.work_cv.notify_one();
             }
@@ -464,26 +523,7 @@ fn execute_work_item(
 }
 
 fn publish_result(inner: &Inner, ticket: u64, result: ApuResult) {
-    let mut signal = false;
-    {
-        let mut control = lock_mutex(&inner.control);
-        if ticket == control.next_publish {
-            signal |= result.id.options & SIGNAL != 0;
-            control.ready.push_back(result);
-            control.next_publish += 1;
-            loop {
-                let next_ticket = control.next_publish;
-                let Some(next) = control.reorder.remove(&next_ticket) else {
-                    break;
-                };
-                signal |= next.id.options & SIGNAL != 0;
-                control.ready.push_back(next);
-                control.next_publish += 1;
-            }
-        } else {
-            control.reorder.insert(ticket, result);
-        }
-    }
+    let signal = lock_mutex(&inner.control).results.publish(ticket, result);
     if signal && inner.event != 0 {
         // SAFETY: `inner.event` is valid until `XApuDisconnect` joins all workers.
         unsafe { SetEvent(inner.event as HANDLE) };
@@ -565,11 +605,8 @@ fn connect_with_policy(
         conn_addr: memory as usize,
         control: Mutex::new(Control {
             queued: vec![0; streams],
-            ready: VecDeque::new(),
-            reorder: BTreeMap::new(),
-            next_publish: 0,
+            results: Results::new(streams * input.commands_per_stream as usize),
             commands: 0,
-            dequeued: 0,
         }),
         streams: (0..streams)
             .map(|_| StreamSlot {
@@ -581,7 +618,7 @@ fn connect_with_policy(
             })
             .collect(),
         sched: Mutex::new(Sched {
-            ready_streams: VecDeque::new(),
+            ready_streams: VecDeque::with_capacity(if n_workers == 0 { 0 } else { streams }),
             idle_workers: 0,
             shutdown: false,
         }),
@@ -744,7 +781,7 @@ pub extern "system" fn XApuEnqueueCommand(
     // targeting the same stream can never append commands out of ticket order.
     // Lock hierarchy: `control` -> `streams[stream].queue` (never reversed;
     // workers acquire `queue` and `control` separately).
-    let (total_cmds, need_sched) = {
+    let (total_cmds, ticket, need_sched) = {
         let mut control = lock_mutex(&inner.control);
         if control.queued[stream] >= inner.per_stream {
             return QUEUE_FULL;
@@ -769,11 +806,11 @@ pub extern "system" fn XApuEnqueueCommand(
                 false
             }
         };
-        (control.commands as u32, need_sched)
+        (control.commands as u32, ticket, need_sched)
     };
     if need_sched {
         let mut sched = lock_mutex(&inner.sched);
-        sched.ready_streams.push_back(stream);
+        sched.ready(ticket, stream);
         if sched.idle_workers > 0 {
             inner.work_cv.notify_one();
         }
@@ -1170,12 +1207,11 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     }
     // SAFETY: a connection from `XApuConnect`.
     let mut control = lock_mutex(&unsafe { &*handle }.inner.control);
-    let Some(result) = control.ready.pop_front() else {
+    let Some(result) = control.results.pop() else {
         return PENDING_RESULTS;
     };
     let stream = result.id.stream as usize;
     control.queued[stream] -= 1;
-    control.dequeued = control.dequeued.wrapping_add(1);
     // SAFETY: the title passes room for one result.
     unsafe { out.write_unaligned(result) };
     S_OK
@@ -1189,9 +1225,9 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
     let control = lock_mutex(&unsafe { &*handle }.inner.control);
     if !total.is_null() {
         // SAFETY: optional out parameter.
-        unsafe { total.write(control.dequeued) };
+        unsafe { total.write(control.results.dequeued as u32) };
     }
-    control.ready.len() as u32
+    control.results.ready as u32
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1846,7 +1882,7 @@ mod tests {
         // Prove work is still queued in both `ready_streams` and per-stream
         // pending queues before disconnect sets `sched.shutdown`.
         assert_eq!(
-            lock_mutex(&inner.control).next_publish,
+            lock_mutex(&inner.control).results.ready,
             0,
             "workers must remain gated before shutdown"
         );
@@ -1877,17 +1913,17 @@ mod tests {
         assert_eq!(disconnect.join().unwrap(), S_OK);
 
         let total = (STREAMS * (1 + PROCS_PER_STREAM)) as u64;
-        let control = lock_mutex(&inner.control);
-        assert_eq!(control.next_publish, total, "all accepted commands must publish");
-        assert!(control.reorder.is_empty(), "reorder buffer must be empty after drain");
-        assert_eq!(control.ready.len(), total as usize, "all results must be in ready queue");
-        for (i, res) in control.ready.iter().enumerate() {
+        let mut control = lock_mutex(&inner.control);
+        assert_eq!(control.results.ready, total as usize, "all accepted commands must publish");
+        for i in 0..total {
+            let res = control.results.pop().unwrap();
             let (seq, err, kind, frames) = (res.id.sequence, res.error, res.id.kind, res.frames);
             assert_eq!((seq, err), (i as u32, S_OK), "result {i} out of order or failed");
             if kind == PROCESS {
                 assert_eq!(frames, 960, "result {i} should decode all 960 frames");
             }
         }
+        assert!(control.results.slots.iter().all(Option::is_none));
         drop(control);
 
         for (s, slot) in inner.streams.iter().enumerate() {
@@ -1897,6 +1933,52 @@ mod tests {
         }
         let sched = lock_mutex(&inner.sched);
         assert!(sched.ready_streams.is_empty(), "scheduler queue must be empty");
+    }
+
+    #[test]
+    fn scheduler_runs_a_streams_older_pending_ticket_before_newer_streams() {
+        let mut sched = Sched { ready_streams: VecDeque::new(), idle_workers: 0, shutdown: false };
+        sched.ready(u64::MAX - 1, 0);
+        assert_eq!(sched.ready_streams.pop_front(), Some((u64::MAX - 1, 0)));
+        sched.ready(0, 1);
+        sched.ready(1, 2);
+
+        // Stream 0 just finished and already had its next command pending
+        // before the other streams submitted theirs. Their PCM waits for it.
+        sched.ready(u64::MAX, 0);
+        assert_eq!(sched.ready_streams.pop_front(), Some((u64::MAX, 0)));
+        assert_eq!(sched.ready_streams.pop_front(), Some((0, 1)));
+        assert_eq!(sched.ready_streams.pop_front(), Some((1, 2)));
+    }
+
+    #[test]
+    fn result_ring_keeps_order_and_reuses_slots_after_ticket_wrap() {
+        let mut results = Results::new(3);
+        results.dequeued = u64::MAX - 1;
+        let storage = results.slots.as_ptr();
+
+        let result = |sequence, options| ApuResult {
+            id: CommandId { kind: NOTIFY, stream: 0, sequence, options, context: 0 },
+            state: 0, state_data: 0, usec: 0, error: S_OK,
+            frames: 0, output_length: 0, output: std::ptr::null_mut(),
+            pitch: 1.0, input_length: 0, input: std::ptr::null(),
+        };
+
+        assert!(!results.publish(0, result(2, SIGNAL)));
+        assert!(!results.publish(u64::MAX, result(1, 0)));
+        assert!(results.pop().is_none());
+        assert!(results.publish(u64::MAX - 1, result(0, 0)));
+        assert_eq!(results.ready, 3);
+        for sequence in 0..3 {
+            let seen = results.pop().unwrap().id.sequence;
+            assert_eq!(seen, sequence);
+        }
+
+        assert!(!results.publish(1, result(3, 0)));
+        let seen = results.pop().unwrap().id.sequence;
+        assert_eq!(seen, 3);
+        assert_eq!(results.slots.as_ptr(), storage);
+        assert!(results.pop().is_none());
     }
 
     #[test]
@@ -2232,7 +2314,7 @@ mod tests {
         assert_eq!(connect_with_policy(&input, &mut output, &mut handle, |i| i.process == DECODE_OPUS), S_OK);
 
         // Inject a panic on ticket 1 (the second command); tickets 0, 2, 3 must still succeed
-        // and publish in exact ticket order without stalling `next_publish` / `reorder`.
+        // and publish in exact ticket order without stalling the result ring.
         let inner = unsafe { Arc::clone(&(*handle).inner) };
         *lock_mutex(&inner.before_execute_hook) = Some(Arc::new(|ticket| {
             if ticket == 1 {
