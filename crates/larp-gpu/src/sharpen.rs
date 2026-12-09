@@ -185,13 +185,34 @@ fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
 /// The shader's source: NIS's options ahead of its main file, its header
 /// in the place the main file includes it.
 fn source(hdr: bool) -> String {
-    let options = format!(
+    let mut options = format!(
         "#define NIS_SCALER 0\n#define NIS_HDR_MODE {}\n#define NIS_CLAMP_OUTPUT {}\n#define NIS_BLOCK_WIDTH {BLOCK}\n\
          #define NIS_BLOCK_HEIGHT {BLOCK}\n#define NIS_THREAD_GROUP_SIZE {THREADS}\n",
         u8::from(hdr),
         u8::from(!hdr)
     );
+    // The HDR shader's sole square root is in getY. A signed RGBA16F
+    // reconstruction undershoot can give a negative dot product and a NaN
+    // gain for all channels. Restrict the luminance proxy's domain while
+    // preserving the signed RGB sample itself and NVIDIA's SDK sources.
+    if hdr {
+        options.push_str("float larpLumaSqrt(float y) { return sqrt(max(0.0f, y)); }\n#define sqrt(y) larpLumaSqrt(y)\n");
+    }
     options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
+}
+
+#[cfg(test)]
+#[test]
+fn the_hdr_luminance_guard_compiles_for_shader_model_5_1_and_is_absent_from_sdr() {
+    use windows::core::s;
+    let hdr = source(true);
+    let sdr = source(false);
+    assert_eq!(NIS_SCALER.matches("sqrt(").count(), 1, "recheck the scope of the HDR wrapper for this SDK version");
+    assert!(hdr.contains("return sqrt(max(0.0f, y))"));
+    assert!(!sdr.contains("larpLumaSqrt"));
+    for shader in [&hdr, &sdr] {
+        crate::host::compile(shader, s!("main"), s!("cs_5_1")).unwrap();
+    }
 }
 
 /// What the pass records with: the heap of its views, the root signature,

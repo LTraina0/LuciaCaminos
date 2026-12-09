@@ -38,6 +38,8 @@ windows = { workspace = true, features = [
 cc = "1"
 
 [dev-dependencies]
+windows = { workspace = true, features = ["Win32_System_StationsAndDesktops"] }
+tracing-subscriber.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 
 [features]

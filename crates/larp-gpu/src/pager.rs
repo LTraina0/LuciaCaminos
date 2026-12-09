@@ -875,6 +875,27 @@ unsafe fn alloc_map_in(st: &mut State, t: &Locked, map: *mut u8, admission: MapA
     let MapAdmission { virtuals, count, blocks, mut room } = admission;
     // SAFETY: the map stays live while it is handed out, by the caller's contract.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
+    if room < PAGE as u64 && count > 1 {
+        // A later small chunk that cannot fit now cannot fit after earlier
+        // chunks take slots either. Avoid committing and undoing their blocks.
+        // The first chunk already has a cheap failure path with nothing to undo.
+        let mut needed = [0usize; 2];
+        for i in 1..count {
+            let bytes = size(i);
+            if bytes < BIG {
+                let class = usize::from(i >= virtuals);
+                needed[class] = needed[class].max(slots_for(bytes) as usize);
+            }
+        }
+        if needed.iter().enumerate().any(|(class, &n)| {
+            n != 0 && st.runs[class][n..].iter().all(BTreeSet::is_empty)
+        }) {
+            t.starve();
+            refuse(REFUSED_BUDGET, PAGE as u64);
+            add(REFUSED_MAPS, 1);
+            return false;
+        }
+    }
     // The ABI has two byte-sized counts. Staging their destinations on the
     // stack keeps the caller's map unchanged if any hand-out fails.
     let mut destinations = [MaybeUninit::<usize>::uninit(); 2 * u8::MAX as usize];
@@ -1393,10 +1414,25 @@ mod tests {
         starved = 0;
         let mixed = [0x0101, 9, 0, 10, PAGE as u64, 0, 11, SLOT as u64];
         let mut denied = mixed;
-        assert!(!try_map(&mut state, &mut denied));
+        let operations = || (FRAME[COMMITS].load(Relaxed), FRAME[DECOMMITS].load(Relaxed));
+        let before = operations();
+        for _ in 0..2 {
+            assert!(!try_map(&mut state, &mut denied));
+        }
+        assert_eq!(operations(), before);
         assert_eq!(denied, mixed);
         assert_eq!((used, state.counted, peak, starved), (PAGE as u64, PAGE as u64, PAGE as u64, 1));
         assert!(state.blocks.is_empty());
+
+        // The same block followed by a CPU slot can use the partially
+        // occupied CPU page even with no budget left after the block.
+        let mut fits = [2, 0, 0, 0, PAGE as u64, 0, 0, SLOT as u64];
+        assert!(try_map(&mut state, &mut fits));
+        assert_eq!(fits[6], (base + 3 * SLOT) as u64);
+        assert_eq!((used, state.counted), (budget, budget));
+        state.unslot(&locked, fits[6] as usize, 1, "the mixed map's slot");
+        assert!(state.unblock(fits[3] as usize, PAGE as u64, Kind::Cpu, "the mixed map's block").is_some());
+        locked.set_used(used - PAGE as u64);
 
         // An arena shortage has its own reason even when the budget fits.
         budget = 9 * PAGE as u64;

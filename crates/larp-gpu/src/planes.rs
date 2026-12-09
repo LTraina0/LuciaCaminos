@@ -10,10 +10,10 @@
 //! it passes is the constant 0, 0, 1, 1) whatever its size, and the
 //! console's display lays them over each other.
 //!
-//! Here the window's back buffer is the screen: every plane is drawn over
-//! all of it, stretched if it is of another size, the base plane as it is
-//! and each other one, in the order the title gives them, blended over what
-//! is there by its alpha. The blend takes the plane's colours as already
+//! Each plane samples the source rectangle the title supplied. On native
+//! aspect overrides, an authored 16:9 image fits inside the output. The
+//! base initializes its bars, and each overlay, in the order the title
+//! gives them, blends over the result. The blend takes the plane's colours as already
 //! weighted by its alpha (one, one minus alpha): that is what blending
 //! interface elements into a cleared target leaves in it.
 //!
@@ -39,6 +39,8 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float4 source_rect;   // offset.xy, scale.zw in normalized allocation coordinates
+    float4 source_limits; // first and last texel centers of the guest rectangle
 };
 struct Corner {
     float4 at : SV_Position;
@@ -62,7 +64,11 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    float2 uv = c.uv;
+    if ((flags & 4u) != 0u) {
+        uv = clamp(source_rect.xy + uv * source_rect.zw, source_limits.xy, source_limits.zw);
+    }
+    float4 col = plane.Sample(stretch, uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -175,7 +181,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 12,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -330,13 +336,93 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     })
 }
 
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+fn aspect_client() -> Option<[u32; 2]> {
     static STRETCH: OnceLock<bool> = OnceLock::new();
     if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
         return None;
     }
-    let win = crate::host::shown_client_size()?;
-    aspect_viewport_for(buf, win)
+    crate::host::shown_client_size()
+}
+
+pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    aspect_viewport_for(buf, aspect_client()?)
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Source {
+    pub size: [u32; 2],
+    pub rect: Option<[i32; 4]>,
+}
+
+/// A valid, nonempty subrectangle of the allocation. A null rectangle
+/// means the full allocation, which can still use the direct-copy path.
+/// Malformed title coordinates retain the previous full-resource behavior.
+pub(crate) fn crop(rect: Option<[i32; 4]>, size: [u32; 2]) -> Option<[u32; 4]> {
+    let [l, t, r, b] = rect?;
+    if l < 0 || t < 0 || r <= l || b <= t || r as u32 > size[0] || b as u32 > size[1] {
+        return None;
+    }
+    let bounds = [l as u32, t as u32, r as u32, b as u32];
+    (bounds != [0, 0, size[0], size[1]]).then_some(bounds)
+}
+
+impl Source {
+    fn is_authored(self) -> bool {
+        let [w, h] = crop(self.rect, self.size).map_or(self.size, |[l, t, r, b]| [r - l, b - t]);
+        h > 0 && u64::from(w) * 9 == u64::from(h) * 16
+    }
+}
+
+/// One snapshot for all planes of this Present. DXGI scales this back buffer
+/// to the client after the layer draws into it.
+pub(crate) struct FrameLayout {
+    full: D3D12_VIEWPORT,
+    world: D3D12_VIEWPORT,
+    authored: D3D12_VIEWPORT,
+    native: bool,
+}
+
+impl FrameLayout {
+    pub(crate) fn current(size: [u32; 2], primary: Source) -> Self {
+        let native = larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1]));
+        Self::new(size, aspect_client().unwrap_or(size), native, primary)
+    }
+
+    fn new(size: [u32; 2], client: [u32; 2], native: bool, primary: Source) -> Self {
+        let full = D3D12_VIEWPORT {
+            Width: size[0] as f32, Height: size[1] as f32, MaxDepth: 1.0,
+            ..Default::default()
+        };
+        let world = aspect_viewport_for(size, client).unwrap_or(full);
+        // A standalone 16:9 image fills the largest 16:9 area of the client.
+        // An authored HUD over a native world has to stay in the world's area.
+        let authored = if native && primary.is_authored() {
+            crate::hud_layout::fit_authored(full, (client[0], client[1]))
+        } else {
+            crate::hud_layout::fit_authored(world, (size[0], size[1]))
+        };
+        Self { full, world, authored, native }
+    }
+
+    fn viewport(&self, source: Source, positioned_hud: bool) -> D3D12_VIEWPORT {
+        if self.native && !positioned_hud && source.is_authored() { self.authored } else { self.world }
+    }
+
+    fn covers_target(&self, vp: D3D12_VIEWPORT) -> bool {
+        vp.Width == self.full.Width && vp.Height == self.full.Height
+    }
+
+    pub(crate) fn can_copy_primary(&self, primary: Source) -> bool {
+        self.covers_target(self.viewport(primary, false))
+    }
+}
+
+fn crop_uv([l, t, r, b]: [u32; 4], size: [u32; 2]) -> [f32; 8] {
+    let (w, h) = (size[0] as f32, size[1] as f32);
+    [
+        l as f32 / w, t as f32 / h, (r - l) as f32 / w, (b - t) as f32 / h,
+        (l as f32 + 0.5) / w, (t as f32 + 0.5) / h, (r as f32 - 0.5) / w, (b as f32 - 0.5) / h,
+    ]
 }
 
 pub(crate) fn record(
@@ -348,6 +434,8 @@ pub(crate) fn record(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
+    source: Source,
+    layout: &FrameLayout,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
@@ -382,27 +470,17 @@ pub(crate) fn record(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let window_viewport = aspect_viewport(size);
-        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        });
-        if blend && !crate::hud_layout::active()
-            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
-            let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
+        let sub = crop(source.rect, source.size);
+        let mut constants = [0u32; 12];
+        constants[..3].copy_from_slice(&[exposure_mul.to_bits(), paper_white.to_bits(), flags]);
+        if let Some(rect) = sub {
+            constants[2] |= 4;
+            constants[4..].copy_from_slice(&crop_uv(rect, source.size).map(f32::to_bits));
         }
-        if !blend && window_viewport.is_some() {
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        let vp = layout.viewport(source, blend && crate::hud_layout::active());
+        // Each rotating back buffer owns its bars; overlays preserve the scene.
+        if !blend && !layout.covers_target(vp) {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);
@@ -417,6 +495,67 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn present_source_rect_uses_texel_centers_inside_the_requested_region() {
+        let size = [512, 256];
+        for rect in [None, Some([0, 0, 512, 256]), Some([-1, 0, 8, 8]), Some([4, 0, 4, 8]), Some([0, 0, 513, 256])] {
+            assert!(crop(rect, size).is_none());
+        }
+        let rect = crop(Some([64, 32, 320, 160]), size).unwrap();
+        let [x, y, w, h, x0, y0, x1, y1] = crop_uv(rect, size);
+        assert_eq!([x, y, w, h], [0.125, 0.125, 0.5, 0.5]);
+        assert_eq!([x0 * 512.0, y0 * 256.0, x1 * 512.0, y1 * 256.0], [64.5, 32.5, 319.5, 159.5]);
+        let uv = crop_uv(crop(Some([1, 2, 2, 3]), size).unwrap(), size);
+        assert_eq!((uv[4], uv[5]), (uv[6], uv[7]));
+    }
+
+    #[test]
+    fn authored_primary_fills_largest_centered_16_9_area_after_moving_the_window() {
+        let movie = Source { size: [1920, 1080], rect: None };
+        let sub = Source { size: [2048, 1200], rect: Some([32, 20, 1952, 1100]) };
+        for (buf, client, expected) in [
+            ([3440, 1440], [3440, 1440], [440.0, 0.0, 2560.0, 1440.0]),
+            ([2560, 1600], [2560, 1600], [0.0, 80.0, 2560.0, 1440.0]),
+            ([3440, 1440], [2560, 1600], [0.0, 80.0, 2560.0, 1440.0]),
+            ([2560, 1600], [3440, 1440], [440.0, 0.0, 2560.0, 1440.0]),
+            ([3440, 1440], [1024, 768], [0.0, 96.0, 1024.0, 576.0]),
+        ] {
+            let sx = client[0] as f32 / buf[0] as f32;
+            let sy = client[1] as f32 / buf[1] as f32;
+            for source in [movie, sub] {
+                let view = FrameLayout::new(buf, client, true, source);
+                let vp = view.viewport(source, false);
+                let physical = [vp.TopLeftX * sx, vp.TopLeftY * sy, vp.Width * sx, vp.Height * sy];
+                for (got, want) in physical.into_iter().zip(expected) {
+                    assert!((got - want).abs() < 0.01, "{buf:?} -> {client:?}: {physical:?}");
+                }
+                assert_eq!(view.viewport(movie, false), vp);
+                assert!(!view.can_copy_primary(source));
+            }
+        }
+    }
+
+    #[test]
+    fn authored_overlay_stays_inside_world_and_custom_hud_keeps_its_own_layout() {
+        let buf = [3440, 1440];
+        let client = [2560, 1600];
+        let world = Source { size: buf, rect: None };
+        let hud = Source { size: [1920, 1080], rect: None };
+        let fit = FrameLayout::new(buf, client, true, world);
+        assert_eq!(fit.viewport(world, false), fit.world);
+        assert_eq!(fit.viewport(hud, true), fit.world);
+        let centered = fit.viewport(hud, false);
+        assert!(centered.Width < fit.world.Width);
+        assert_eq!(centered.Height, fit.world.Height);
+        let authored_primary = FrameLayout::new(buf, client, true, hud);
+        assert!(authored_primary.viewport(hud, false).Width > centered.Width);
+
+        let matched = FrameLayout::new(buf, buf, true, world);
+        assert!(matched.can_copy_primary(world));
+        let implicit = FrameLayout::new(buf, client, false, hud);
+        assert_eq!(implicit.viewport(hud, false), implicit.world);
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {

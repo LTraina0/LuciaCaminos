@@ -1139,6 +1139,7 @@ mod tests {
                 .map(|idx| size_of(res.choices[idx].value))
         };
         assert_eq!(parsed_dims("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parsed_dims("2560x1600"), Some((2560, 1600)));
         assert_eq!(parsed_dims("1440p"), Some((2560, 1440)));
         assert_eq!(parsed_dims("1080P"), Some((1920, 1080)));
         assert_eq!(parsed_dims("936p"), Some((1664, 936)));

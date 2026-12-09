@@ -323,10 +323,15 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     }
     let began = std::time::Instant::now();
     let mut made_here = false;
+    let trace = phase::active();
     let t = cell.get_or_init(|| {
         made_here = true;
-        init()
+        let init_trace = phase::active();
+        let value = init();
+        if let Some(timer) = init_trace { timer.end("shader_init", "initializer"); }
+        value
     });
+    if !made_here && let Some(timer) = trace { timer.end("shader_wait", "shared_once_lock"); }
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
     t.as_ref()
@@ -952,6 +957,7 @@ mod created;
 pub(crate) mod host;
 mod make;
 mod manifest;
+mod phase;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations

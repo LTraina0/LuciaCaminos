@@ -1,5 +1,6 @@
 //! Experimental minimap placement and scale, applied before HUD composition.
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 static EDGES: AtomicBool = AtomicBool::new(false);
 static SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
@@ -88,23 +89,36 @@ pub fn selected_virtual_size(output: (u32, u32)) -> Option<(u32, u32)> {
     )
 }
 
-pub(crate) fn viewport(
-    original: windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
-    minimap: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT> {
+/// Fit the authored 16:9 canvas inside the viewport. `output` describes
+/// the aspect at which this viewport will appear, including any later
+/// stretching of the render target to the physical window.
+pub(crate) fn fit_authored(view: D3D12_VIEWPORT, output: (u32, u32)) -> D3D12_VIEWPORT {
+    let (w, h) = output;
+    if w == 0 || h == 0 { return view; }
+    let ratio = (h as f32 * 16.0) / (w as f32 * 9.0);
+    let width = view.Width * ratio.min(1.0);
+    let height = view.Height * ratio.recip().min(1.0);
+    D3D12_VIEWPORT {
+        TopLeftX: view.TopLeftX + (view.Width - width) * 0.5,
+        TopLeftY: view.TopLeftY + (view.Height - height) * 0.5,
+        Width: width,
+        Height: height,
+        ..view
+    }
+}
+
+pub(crate) fn viewport(original: D3D12_VIEWPORT, minimap: bool) -> Option<D3D12_VIEWPORT> {
     if !active() { return None; }
     let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
-    let (stage_width, stage_height) = virtual_size((width, height), false, 1.0)?;
-    let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
+    let fit = fit_authored(original, (width, height));
     let scale = if minimap { f32::from_bits(SCALE.load(Ordering::Relaxed)) } else { 1.0 };
     let edges = minimap && EDGES.load(Ordering::Relaxed);
     virtual_size((width, height), edges, scale)?;
-    let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
-    Some(windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
-        TopLeftX: left,
-        TopLeftY: 2160.0 * (1.0 - scale),
-        Width: 3840.0 * ratio * scale,
-        Height: 2160.0 * scale,
+    Some(D3D12_VIEWPORT {
+        TopLeftX: if edges { original.TopLeftX } else { fit.TopLeftX },
+        TopLeftY: if edges { original.TopLeftY + original.Height - fit.Height * scale } else { fit.TopLeftY + fit.Height * (1.0 - scale) },
+        Width: fit.Width * scale,
+        Height: fit.Height * scale,
         ..original
     })
 }

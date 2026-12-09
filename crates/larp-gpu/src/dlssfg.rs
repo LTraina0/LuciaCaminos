@@ -1234,6 +1234,10 @@ struct Presenting {
     sent: u64,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
+    /// Source rectangles of the pictures being shown. Updated only after
+    /// all pending pictures of the previous title frame have been presented.
+    scene_source: crate::planes::Source,
+    overlay_sources: Vec<crate::planes::Source>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
@@ -1286,6 +1290,8 @@ impl Presenting {
             sent: 0,
             lists: Vec::new(),
             pictures: None,
+            scene_source: Default::default(),
+            overlay_sources: Vec::new(),
             feature: None,
             refused: None,
             retiring: Vec::new(),
@@ -1408,10 +1414,14 @@ impl Presenting {
         };
         let Ok(back) = back else { return };
         let (size, format) = self.window;
+        let scene_rect = self.scene_source;
+        let overlay_rects = std::mem::take(&mut self.overlay_sources);
         // Copied where it has the window's size, drawn stretched where not.
+        let layout = crate::planes::FrameLayout::current(size, scene_rect);
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
+            && crate::planes::crop(scene_rect.rect, size).is_none()
             && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport(size).is_none();
+            && layout.can_copy_primary(scene_rect);
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, CARD_SHOWN, |list, _| {
@@ -1434,10 +1444,10 @@ impl Presenting {
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false, scene_rect, &layout);
                     }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    for ((plane, viewed), &rect) in pictures.over.iter().zip(&overlay_rects) {
+                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true, rect, &layout);
                     }
                 }
                 if crate::overlay::shown() {
@@ -1447,6 +1457,7 @@ impl Presenting {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
+        self.overlay_sources = overlay_rects;
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
@@ -1764,7 +1775,7 @@ fn a_failed_evaluation_names_its_result() {
 
 /// A plane the title lays over its picture (a title texture's host copy)
 /// and the format it is read in.
-pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
+pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT, crate::planes::Source);
 
 /// `generator` goes off at the title's next present ([`switch`]) and stays
 /// off: what failed would fail again.
@@ -2017,12 +2028,13 @@ pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
+    scene_source: crate::planes::Source,
     over: &[Over],
-    size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
 ) -> bool {
+    let size = scene_source.size;
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
     // since its last present, if any, is it (`crate::hudless`). Consumed
@@ -2049,6 +2061,9 @@ pub(crate) fn present(
     p.land();
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
+    p.scene_source = scene_source;
+    p.overlay_sources.clear();
+    p.overlay_sources.extend(over.iter().map(|plane| plane.2));
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();

@@ -257,16 +257,36 @@ mod tests {
     #[test]
     #[ignore = "requires two active outputs, a native D3D12 adapter and an interactive Windows desktop"]
     fn follow_hidden_window_across_outputs() {
-        verify_hidden_window(true);
+        verify_hidden_window(true, false);
     }
 
     #[test]
     #[ignore = "requires one active output, a native D3D12 adapter and an interactive Windows desktop"]
     fn present_hidden_window_on_single_output() {
-        verify_hidden_window(false);
+        verify_hidden_window(false, false);
     }
 
-    fn verify_hidden_window(across_outputs: bool) {
+    #[test]
+    #[ignore = "requires one active output and a D3D12 adapter; run in a separate test process"]
+    fn restore_minimized_borderless_on_private_desktop() {
+        use windows::Win32::System::StationsAndDesktops::*;
+        use windows::core::{HSTRING, PCWSTR};
+        // Create a desktop for this test thread. It is never made the input desktop.
+        let name = HSTRING::from(format!("LarpWindowTest-{}", std::process::id()));
+        unsafe {
+            let access = DESKTOP_CREATEWINDOW.0 | DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0;
+            let desktop = CreateDesktopW(&name, PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0), access, None).unwrap();
+            let handle = desktop.0 as usize;
+            let result = std::thread::spawn(move || {
+                SetThreadDesktop(HDESK(handle as _)).unwrap();
+                verify_hidden_window(false, true);
+            }).join();
+            CloseDesktop(desktop).unwrap();
+            if let Err(error) = result { std::panic::resume_unwind(error); }
+        }
+    }
+
+    fn verify_hidden_window(across_outputs: bool, exercise_minimize: bool) {
         use windows::Win32::Foundation::{LPARAM, RECT};
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::*;
@@ -381,7 +401,12 @@ mod tests {
                     "{name:?}: {:?}, interval={interval}, flags={:#x}, Present={:#x}",
                     policy.vrr, flags.0, result.0
                 );
-                assert_eq!(result, windows::Win32::Foundation::S_OK);
+                if exercise_minimize {
+                    // DWM may report an occluded surface on a non-input desktop.
+                    assert!(matches!(result, windows::Win32::Foundation::S_OK | windows::Win32::Foundation::DXGI_STATUS_OCCLUDED));
+                } else {
+                    assert_eq!(result, windows::Win32::Foundation::S_OK);
+                }
                 assert!(!IsWindowVisible(hwnd).as_bool());
                 assert_ne!(
                     policy.vrr,
@@ -394,7 +419,7 @@ mod tests {
                 SetWindowPos(hwnd, None, (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2, 64, 64,
                     SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
                 assert_eq!(output(hwnd), monitor);
-                crate::host::verify_chain_extent_transitions(hwnd, extent(&monitor_info(monitor).unwrap()));
+                crate::host::verify_chain_extent_transitions(hwnd, extent(&monitor_info(monitor).unwrap()), exercise_minimize);
             }
             if across_outputs {
                 crate::host::verify_chain_monitor_moves(hwnd, &outputs);

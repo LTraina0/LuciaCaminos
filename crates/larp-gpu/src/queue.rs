@@ -816,21 +816,27 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
 }
 
 /// A present's plane as the title fills it (`frame_submit_thread_main`,
-/// 72 bytes each): frame token, the plane's resources, then the part of
-/// each that is shown and where on the screen (the title gives the whole
-/// of one resource over the whole screen, `crate::planes`) and its colour
-/// space.
+/// 72 bytes each): frame token, resources, source rectangles in texels,
+/// normalized destinations and colour space. The title supplies one image
+/// per plane and a full-screen destination.
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
-    _source: *const u8,
+    source: *const [i32; 4],
     _placement: *const u8,
     colour_space: u32,
     _rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
+impl Plane {
+    /// First source rectangle, in texels of the first resource.
+    /// Its submit routine passes a stack rectangle for the duration of PresentX.
+    unsafe fn source_rect(&self) -> Option<[i32; 4]> {
+        (!self.source.is_null()).then(|| unsafe { self.source.read_unaligned() })
+    }
+}
 /// The colour space a plane in HDR10 has: PQ over BT.2020
 /// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 const HDR10_COLOUR_SPACE: u32 = 12;
@@ -1162,9 +1168,9 @@ fn base_plane(planes: &[Plane]) -> usize {
 /// Shows the planes' first resources in our window, the others laid over
 /// the base plane ([`base_plane`], `crate::planes`).
 ///
-/// shortcut: every plane whole over the whole window, whatever part and
-/// placement its parameters give; the sources expected in the common
-/// state.
+/// Samples the first source rectangle for each resource. The title's
+/// destination is the full display, and its sources are expected in the
+/// common state.
 extern "system" fn present(
     _: This,
     planes: u32,
@@ -1268,10 +1274,14 @@ extern "system" fn present(
             .enumerate()
             .filter(|&(i, plane)| i != base && plane.count > 0 && !plane.resources.is_null())
             // SAFETY: each plane lists `count` resources.
-            .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
+            .filter_map(|(_, plane)| unsafe {
+                crate::resource::host_copy(*plane.resources)
+                    .map(|texture| (texture, plane.source_rect()))
+            })
             .collect();
         let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        // SAFETY: as above, the first rectangle belongs to the first resource.
+        let shown = host.present(&texture, unsafe { plane.source_rect() }, &over, frame);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
@@ -1420,7 +1430,7 @@ mod tests {
             token: 0,
             count: 1,
             resources: resource,
-            _source: std::ptr::null(),
+            source: std::ptr::null(),
             _placement: std::ptr::null(),
             colour_space,
             _rest: [0; 7],

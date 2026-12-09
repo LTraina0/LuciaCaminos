@@ -3196,7 +3196,7 @@ fn create() -> windows::core::Result<Host> {
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
-unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+pub(crate) unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
@@ -14300,6 +14300,9 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    // Optional display trace: primary plane followed by the alpha overlays.
+    plane_sizes: Vec<crate::planes::Source>,
+    plane_trace_at: Option<std::time::Instant>,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -16715,7 +16718,8 @@ impl Host {
     pub(crate) fn present(
         &self,
         shown: &crate::resource::HostTexture,
-        over: &[std::sync::Arc<crate::resource::HostTexture>],
+        source: Option<[i32; 4]>,
+        over: &[(std::sync::Arc<crate::resource::HostTexture>, Option<[i32; 4]>)],
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
@@ -16728,9 +16732,9 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
+        let over: Vec<crate::dlssfg::Over> = over
             .iter()
-            .filter_map(|plane| {
+            .filter_map(|(plane, rect)| {
                 // SAFETY: a live resource.
                 let of = unsafe { plane.texture.GetDesc() };
                 let Some(viewed) = swap_format(of.Format) else {
@@ -16740,43 +16744,48 @@ impl Host {
                     }
                     return None;
                 };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
+                Some((&**plane, viewed, crate::planes::Source { size: [of.Width as u32, of.Height], rect: *rect }))
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        let primary = crate::planes::Source { size: [own.0, own.1], rect: source };
+        let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2.size[0], p.2.size[1])));
         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
         }
-        // The first plane is copied where it has the picture's size and no
-        // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = own == (width, height)
-            && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport([width, height]).is_none();
-        if !over.is_empty() {
-            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !ONCE.swap(true, Ordering::Relaxed) {
-                tracing::debug!(
-                    first = ?own,
-                    over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
-                    picture = ?(width, height),
-                    frame,
-                    "present: the title presents more than one plane; the later ones are blended over the first"
-                );
-            }
-        }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let p = self.prepare_presenter(&mut presenter, width, height, format, frame)?;
+        // The first plane is copied where it has the picture's size and no
+        // exposure adjustment is active; otherwise it is drawn through `planes`.
+        let layout = crate::planes::FrameLayout::current([width, height], primary);
+        let whole = own == (width, height)
+            && crate::planes::crop(source, [own.0, own.1]).is_none()
+            && !crate::planes::exposure_active()
+            && layout.can_copy_primary(primary);
+        if tracing::enabled!(target: "larp_gpu::display_planes", tracing::Level::INFO) {
+            let sizes = std::iter::once(primary).chain(over.iter().map(|plane| plane.2));
+            // Stable frames do not read the clock or allocate. If a title
+            // animates source rectangles, coalesce the trace to one sample/s.
+            if !p.plane_sizes.iter().copied().eq(sizes.clone())
+                && p.plane_trace_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1))
+            {
+                p.plane_trace_at = Some(std::time::Instant::now());
+                p.plane_sizes.clear();
+                p.plane_sizes.extend(sizes);
+                tracing::info!(target: "larp_gpu::display_planes", frame,
+                    ?primary, overlays = ?&p.plane_sizes[1..], output = ?(width, height),
+                    "present plane configuration");
+            }
+        }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
-        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(self, &p.swap_chain, shown, primary, &over, [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
             return Some(false);
@@ -16835,10 +16844,10 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false, primary, &layout);
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true, plane.2, &layout);
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -17093,6 +17102,10 @@ impl Host {
                 // Only a window that is already borderless may need its one-pixel
                 // DSC guard adjusted. Preserve its saved placement and focus.
                 let _ = PostMessageW(Some(hwnd), WM_APP_REFIT_BORDERLESS, WPARAM(0), LPARAM(0));
+            } else if std::env::var_os("LARP_DISPLAY_MONITOR").is_some() {
+                // Move first: borderless must save its windowed placement on
+                // the selected output, including when it is a secondary one.
+                let _ = PostMessageW(Some(hwnd), WM_APP_START_OUTPUT, WPARAM(0), LPARAM(0));
             }
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
@@ -17139,13 +17152,15 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                plane_sizes: Vec::new(),
+                plane_trace_at: None,
             })
         }
     }
 }
 
 #[cfg(test)]
-pub(super) fn verify_chain_extent_transitions(hwnd: HWND, monitor_size: (u32, u32)) {
+pub(super) fn verify_chain_extent_transitions(hwnd: HWND, monitor_size: (u32, u32), exercise_minimize: bool) {
     let host = host().expect("native D3D12 host");
     let mut presenter = None;
     let before = SHOWN_IN.swap(hwnd.0 as usize, Ordering::AcqRel);
@@ -17184,8 +17199,12 @@ pub(super) fn verify_chain_extent_transitions(hwnd: HWND, monitor_size: (u32, u3
             }
         }
         if index == 0 {
+            let output = crate::present_policy::monitor_info(crate::present_policy::output(hwnd)).unwrap();
+            // SAFETY: a successful GetMonitorInfoA terminated the Win32 display name.
+            let device = unsafe { std::ffi::CStr::from_ptr(output.szDevice.as_ptr()) }.to_str().unwrap();
+            assert!(place_on_output(hwnd, device), "{device}");
             assert!(WINDOWED.lock().unwrap().is_none());
-            assert!(alt_enter(hwnd.0, WM_APP_BORDERLESS, 0, 0));
+            assert!(alt_enter(hwnd.0, WM_SYSKEYDOWN, 0x0d, 1 << 29));
         }
         let mut actual = RECT::default();
         unsafe { GetWindowRect(hwnd, &mut actual) }.unwrap();
@@ -17195,6 +17214,60 @@ pub(super) fn verify_chain_extent_transitions(hwnd: HWND, monitor_size: (u32, u3
         assert!(unsafe { windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut m) }.as_bool());
         let trim = (m.rcMonitor.bottom - m.rcMonitor.top) - (actual.bottom - actual.top);
         assert_eq!(trim, i32::from(large), "DSC borderless geometry");
+        if index == 1 {
+            // Model the stale bounds Windows can leave after changing the
+            // output layout. Do not change the real desktop configuration.
+            unsafe {
+                SetWindowPos(hwnd, None, actual.left + 3, actual.top + 5, 320, 200,
+                    SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+            }
+            assert!(!alt_enter(hwnd.0, WM_DISPLAYCHANGE, 32, 0));
+            let mut message = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut message, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE).as_bool() {
+                    assert!(alt_enter(hwnd.0, message.message, 0, 0));
+                }
+            }
+            let mut restored = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut restored) }.unwrap();
+            assert_eq!(restored, actual, "display change must restore the complete borderless bounds");
+            let p = host.prepare_presenter(&mut presenter, width, 64, DXGI_FORMAT_R8G8B8A8_UNORM, index as u64).unwrap();
+            assert_eq!(p.swap_chain.as_raw(), swap_address);
+            unsafe { p.swap_chain.Present(interval, flags) }.ok().unwrap();
+            println!("borderless recovered from 320x200 to {restored:?}; same chain presented");
+            if exercise_minimize {
+                // This case owns a private desktop. STATIC does not forward the title's
+                // WM_SIZE messages; invoke that same handler for the two restore notifications.
+                unsafe {
+                    SetWindowPos(hwnd, None, actual.left + 3, actual.top + 5, 320, 200,
+                        SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+                    let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                    assert!(IsIconic(hwnd).as_bool());
+                    assert!(!alt_enter(hwnd.0, WM_DISPLAYCHANGE, 32, 0));
+                    assert!(PeekMessageW(&mut message, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE).as_bool());
+                    assert!(alt_enter(hwnd.0, message.message, 0, 0));
+                    assert!(IsIconic(hwnd).as_bool());
+                    assert!(!alt_enter(hwnd.0, WM_SIZE, SIZE_MINIMIZED as usize, 0));
+                    assert!(!PeekMessageW(&mut message, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE).as_bool());
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    assert!(!IsIconic(hwnd).as_bool());
+                    GetWindowRect(hwnd, &mut restored).unwrap();
+                    assert_eq!((restored.right-restored.left, restored.bottom-restored.top), (320,200));
+                    for _ in 0..2 { assert!(!alt_enter(hwnd.0, WM_SIZE, SIZE_RESTORED as usize, 0)); }
+                    assert!(PeekMessageW(&mut message, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE).as_bool());
+                    assert!(alt_enter(hwnd.0, message.message, 0, 0));
+                    assert!(!PeekMessageW(&mut message, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE).as_bool());
+                    GetWindowRect(hwnd, &mut restored).unwrap();
+                    assert_eq!(restored, actual);
+                    let p = host.prepare_presenter(&mut presenter, width, 64, DXGI_FORMAT_R8G8B8A8_UNORM, index as u64).unwrap();
+                    assert_eq!(p.swap_chain.as_raw(), swap_address);
+                    let hr = p.swap_chain.Present(interval, flags);
+                    hr.ok().unwrap();
+                    println!("minimize/restore on private desktop: 320x200 -> {restored:?}; two size notifications, one refit, same chain, Present={hr:?}");
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
         assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
         println!("native chain {:?} step={index} buffers={}x64 chain_flags={:#x} present=({interval},{:#x}) hr={:#x} borderless_trim={trim} stable=true",
             monitor_size, width, desc.Flags, flags.0, hr.0);
@@ -17202,9 +17275,13 @@ pub(super) fn verify_chain_extent_transitions(hwnd: HWND, monitor_size: (u32, u3
     // GetWindowPlacement on a never-shown STATIC can report SW_SHOWNORMAL.
     // Restore the actually hidden fixture without activating it between outputs.
     WINDOWED.lock().unwrap().as_mut().unwrap().placement.showCmd = SW_HIDE.0 as u32;
-    assert!(alt_enter(hwnd.0, WM_APP_WINDOWED, 0, 0));
+    assert!(alt_enter(hwnd.0, WM_SYSKEYDOWN, 0x0d, 1 << 29));
     assert!(WINDOWED.lock().unwrap().is_none());
     assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+    assert!(!alt_enter(hwnd.0, WM_DISPLAYCHANGE, 32, 0));
+    let mut msg = MSG::default();
+    assert!(!unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE) }.as_bool(),
+        "a display change in windowed mode leaves manual placement to the user");
     drop(presenter);
     SHOWN_IN.store(before, Ordering::Release);
 }
@@ -17229,11 +17306,14 @@ pub(super) fn verify_chain_monitor_moves(
     let mut presenter = None;
     let before = SHOWN_IN.swap(hwnd.0 as usize, Ordering::AcqRel);
     assert_eq!(before, 0);
-    for (index, ((monitor, r), oversized)) in [(small, true), (large, false), (small, true)].into_iter().enumerate() {
-        unsafe {
-            SetWindowPos(hwnd, None, (r.left + r.right) / 2, (r.top + r.bottom) / 2, 64, 64,
-                SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
-        }
+    let initial = output(hwnd);
+    assert!(!place_on_output(hwnd, "absent display"));
+    assert_eq!(output(hwnd), initial);
+    for (index, ((monitor, _), oversized)) in [(small, true), (large, false), (small, true)].into_iter().enumerate() {
+        let info = monitor_info(*monitor).unwrap();
+        // SAFETY: GetMonitorInfoA terminated the ASCII display device name.
+        let device = unsafe { std::ffi::CStr::from_ptr(info.szDevice.as_ptr()) }.to_str().unwrap();
+        assert!(place_on_output(hwnd, device), "{device}");
         assert_eq!(output(hwnd), *monitor);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
         loop {
@@ -18160,6 +18240,53 @@ extern "system" fn window_proc(
 /// borderless fullscreen safely on its own Win32 message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 const WM_APP_REFIT_BORDERLESS: u32 = 0x8000 + 0x52;
+const WM_APP_START_OUTPUT: u32 = 0x8000 + 0x53;
+
+/// Apply an explicit Windows display name on the window's owning thread,
+/// before switching to borderless. A disconnected output keeps the current
+/// placement. Future Alt+Enter operations always use the window's monitor.
+fn place_on_output(hwnd: HWND, device: &str) -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoA, HDC, HMONITOR, MONITORINFOEXA,
+    };
+    struct Search<'a> {
+        device: &'a str,
+        found: Option<(HMONITOR, RECT)>,
+    }
+    unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> windows::core::BOOL {
+        // SAFETY: enumeration is synchronous, on the caller's window thread.
+        let search = unsafe { &mut *(data.0 as *mut Search<'_>) };
+        let mut info = MONITORINFOEXA::default();
+        info.monitorInfo.cbSize = size_of_val(&info) as u32;
+        if unsafe { GetMonitorInfoA(monitor, &mut info.monitorInfo) }.as_bool() {
+            // SAFETY: a successful GetMonitorInfoA terminated the device name.
+            let name = unsafe { std::ffi::CStr::from_ptr(info.szDevice.as_ptr()) };
+            if name.to_bytes().eq_ignore_ascii_case(search.device.as_bytes()) {
+                search.found = Some((monitor, info.monitorInfo.rcWork));
+                return false.into();
+            }
+        }
+        true.into()
+    }
+    let mut search = Search { device: device.trim(), found: None };
+    // SAFETY: the callback uses search only during this call. GetMonitorInfo,
+    // GetWindowRect and SetWindowPos run in the same window-thread DPI context.
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(visit), LPARAM((&raw mut search) as isize));
+        let Some((monitor, area)) = search.found else { return false; };
+        if crate::present_policy::output(hwnd) == monitor { return true; }
+        let mut current = RECT::default();
+        if GetWindowRect(hwnd, &mut current).is_err() { return false; }
+        let (aw, ah) = (area.right - area.left, area.bottom - area.top);
+        let (w, h) = (current.right - current.left, current.bottom - current.top);
+        if aw <= 0 || ah <= 0 || w <= 0 || h <= 0 { return false; }
+        let scale = (f64::from(aw) / f64::from(w)).min(f64::from(ah) / f64::from(h)).min(1.0);
+        let w = (f64::from(w) * scale).round().max(1.0) as i32;
+        let h = (f64::from(h) * scale).round().max(1.0) as i32;
+        SetWindowPos(hwnd, None, area.left + (aw - w) / 2, area.top + (ah - h) / 2, w, h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER).is_ok()
+    }
+}
 
 /// What the layer does after Alt+Enter switched the shown window, given
 /// whether it is now borderless (`larp-hle`'s settings keep the mode, so the
@@ -18196,6 +18323,27 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if (message == WM_DISPLAYCHANGE || (message == WM_SIZE && wparam != SIZE_MINIMIZED as usize))
+        && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+    {
+        // Let the title and Windows finish handling the new geometry first.
+        // Restoring also covers display changes received while minimized.
+        let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(was) = windowed.as_mut().filter(|w| w.hwnd == hwnd as usize)
+            && (message == WM_DISPLAYCHANGE || std::mem::take(&mut was.refit_on_restore))
+        {
+            unsafe { let _ = PostMessageW(Some(HWND(hwnd)), WM_APP_REFIT_BORDERLESS, WPARAM(0), LPARAM(0)); }
+        }
+        return false;
+    }
+    if message == WM_APP_START_OUTPUT && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        if let Ok(name) = std::env::var("LARP_DISPLAY_MONITOR")
+            && !place_on_output(HWND(hwnd), &name)
+        {
+            tracing::warn!(device = %name, "could not move the presentation window to the requested display");
+        }
+        return true;
+    }
     if message == WM_APP_REFIT_BORDERLESS && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
         refit_borderless(HWND(hwnd));
         return true;
@@ -18279,6 +18427,7 @@ struct Windowed {
     ex_style: isize,
     placement: WINDOWPLACEMENT,
     topmost: bool,
+    refit_on_restore: bool,
 }
 
 // SAFETY: a window's handle as a number and plain values.
@@ -18344,18 +18493,38 @@ fn place_borderless(hwnd: HWND, m: RECT, short: bool, refit: bool) {
 
 fn refit_borderless(hwnd: HWND) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(was) = windowed.as_mut().filter(|w| w.hwnd == hwnd.0 as usize) {
+            was.refit_on_restore = true;
+        }
+        return;
+    }
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let monitor = crate::present_policy::output(hwnd);
     // Same window-coordinate context as switch_borderless; size eligibility uses physical pixels.
     if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() { return; }
     let short = borderless_short(hwnd);
-    {
+    let policy_changed = {
         let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
         let Some(was) = windowed.as_mut().filter(|w| w.hwnd == hwnd.0 as usize) else { return; };
-        if was.topmost == short { return; }
-        was.topmost = short;
+        std::mem::replace(&mut was.topmost, short) != short
+    };
+    if policy_changed {
+        place_borderless(hwnd, info.rcMonitor, short, true);
+        return;
     }
-    place_borderless(hwnd, info.rcMonitor, short, true);
+    // The monitor may have moved or changed resolution with the same DSC
+    // policy. Repair only geometry; a background window keeps its Z order.
+    let mut target = info.rcMonitor;
+    target.bottom -= i32::from(short);
+    let mut actual = RECT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut actual).is_ok() && actual != target {
+            let _ = SetWindowPos(hwnd, None, target.left, target.top, target.right - target.left,
+                target.bottom - target.top, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+        }
+    }
 }
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
@@ -18409,6 +18578,7 @@ fn switch_borderless(hwnd: HWND) {
             ex_style,
             placement,
             topmost: short,
+            refit_on_restore: false,
         });
         tracing::debug!(
             left = m.left,
@@ -18450,7 +18620,7 @@ mod alt_enter_tests {
     }
 
     fn a_window_before() -> Windowed {
-        Windowed { hwnd: 1, style: 0, ex_style: 0, placement: WINDOWPLACEMENT::default(), topmost: false }
+        Windowed { hwnd: 1, style: 0, ex_style: 0, placement: WINDOWPLACEMENT::default(), topmost: false, refit_on_restore: false }
     }
 
     /// The callback gets the mode the window ended in: borderless after a
