@@ -519,3 +519,63 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[path = "../../../../larp-shader/tests/page_boundaries/page_boundary_input.rs"]
+mod phase_input;
+
+/// Time the actual cached/fallback driver boundaries (using a fake driver)
+/// and the actual observer events in a scratch store. Print the release
+/// formatter's lines with --nocapture for an offline report-parser fixture.
+#[test]
+fn targeted_phase_log_keeps_rejected_driver_call_and_fallback_separate() {
+    use super::super::phase::Target;
+    use std::io::{self, Write};
+
+    #[derive(Clone, Default)]
+    struct Output(Arc<Mutex<Vec<u8>>>);
+    impl Write for Output {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let output = Output::default();
+    let sink = output.clone();
+    let logger = tracing_subscriber::fmt().without_time().with_ansi(false)
+        .with_writer(move || sink.clone()).finish();
+    let key = "8c8e4be949f602e662aa75367bfafad7";
+    let target = Target::select(key, true);
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let driver = Driver::default();
+    tracing::subscriber::with_default(logger, || {
+        assert!(!driver.request(&store, BLOB_A, false));
+        await_persistence(&store, BLOB_A);
+        target.making("make_worker", || {
+            // A synthetic compute shader that immediately ends its wave.
+            let container = phase_input::boundary_container(&[0xbf81_0000], 4, 4 << 1, [1, 1, 1]);
+            let shader = larp_shader::emit::translate(&container).expect("translate synthetic compute shader");
+            assert!(!shader.dxil.is_empty());
+            assert!(!driver.request(&store, BLOB_B, false));
+        });
+        await_persistence(&store, BLOB_B);
+        target.making("make_title", || {
+            assert!(!driver.request(&store, BLOB_B, false));
+        });
+    });
+    driver.assert_calls(&[Call::Compiled, Call::Rejected(BLOB_A), Call::Compiled, Call::Accepted(BLOB_B)]);
+    let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<_> = text.lines().filter(|l| l.contains("pso_phase")).collect();
+    let phase = |line: &str, name: &str| line.contains(&format!("phase=\"{name}\""));
+    assert!(lines.iter().all(|l| l.contains(key) && ["instance=", "attempt=", "thread=", "start_us=", "end_us="].iter().all(|f| l.contains(f))));
+    let blob: Vec<_> = lines.iter().filter(|l| phase(l, "driver_blob")).collect();
+    assert_eq!(blob.len(), 2, "{text}");
+    assert!(blob[0].contains(&format!("detail={}", E_INVALIDARG.0)), "{text}");
+    assert!(blob[1].contains("detail=0"), "{text}");
+    assert_eq!(lines.iter().filter(|l| phase(l, "driver_compile")).count(), 1);
+    assert_eq!(lines.iter().filter(|l| phase(l, "shader_translate")).count(), 1);
+    assert_eq!(lines.iter().filter(|l| phase(l, "make_worker")).count(), 1);
+    assert_eq!(lines.iter().filter(|l| phase(l, "make_title")).count(), 1);
+    println!("{text}");
+}

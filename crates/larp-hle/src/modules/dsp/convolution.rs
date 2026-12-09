@@ -34,6 +34,40 @@ pub(super) struct ConvolutionState {
     fft_buf: Box<Spectrum>,
 }
 
+// Keep the operations and accumulation order identical on every target.
+#[inline(always)]
+fn accumulate(out: &mut Spectrum, ring: &[Spectrum], ir: &[Spectrum], head: usize) {
+    let x0 = &ring[head];
+    let h0 = &ir[0];
+    for b in 0..HALF_BINS {
+        out.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
+        out.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
+    }
+    for (k, ir_part) in ir.iter().enumerate().skip(1) {
+        let x_part = &ring[ring_slot(head, ring.len(), k)];
+        for b in 0..HALF_BINS {
+            out.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
+            out.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn accumulate_avx(out: &mut Spectrum, ring: &[Spectrum], ir: &[Spectrum], head: usize) {
+    accumulate(out, ring, ir, head);
+}
+
+fn accumulate_for_host(out: &mut Spectrum, ring: &[Spectrum], ir: &[Spectrum], head: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx") {
+        // SAFETY: the OS and CPU support AVX, as checked above.
+        unsafe { accumulate_avx(out, ring, ir, head) };
+        return;
+    }
+    accumulate(out, ring, ir, head);
+}
+
 impl ConvolutionState {
     /// Parses a partitioned frequency-domain IR for mono 1024-sample convolution.
     pub(super) fn from_desc(desc: &StreamDesc) -> Option<Self> {
@@ -89,25 +123,13 @@ impl ConvolutionState {
         fft1024::<false, true>(&mut self.fft_buf, plan);
         r2c_unpack(&self.fft_buf, &mut self.ring[self.ring_head], plan);
 
-        let n = self.num_partitions;
-        let head = self.ring_head;
-        {
-            let x0 = &self.ring[head];
-            let h0 = &self.ir_partitions[0];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
-                self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
-            }
-        }
-        for k in 1..n {
-            let x_part = &self.ring[ring_slot(head, n, k)];
-            let ir_part = &self.ir_partitions[k];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
-                self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
-            }
-        }
-        self.ring_head = ring_next(head, n);
+        accumulate_for_host(
+            &mut self.fft_buf,
+            &self.ring,
+            &self.ir_partitions,
+            self.ring_head,
+        );
+        self.ring_head = ring_next(self.ring_head, self.num_partitions);
 
         c2r_pack(&mut self.fft_buf, plan);
         bit_reverse_swap(&mut self.fft_buf, plan);
@@ -132,6 +154,38 @@ mod tests {
 
     use super::*;
     use crate::modules::dsp::test_desc;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx_keeps_the_portable_accumulation_bits_across_ring_wrap() {
+        if !std::arch::is_x86_feature_detected!("avx") {
+            return;
+        }
+        let mut seed = 0x5386_a8ce_2743_a8bf;
+        let mut spectrum = || Spectrum {
+            re: std::array::from_fn(|_| next_rand_f32(&mut seed)),
+            im: std::array::from_fn(|_| next_rand_f32(&mut seed)),
+        };
+        for count in [1, 3, 19] {
+            let ring: Vec<_> = (0..count).map(|_| spectrum()).collect();
+            let ir: Vec<_> = (0..count).map(|_| spectrum()).collect();
+            for head in [0, count / 2, count - 1] {
+                let mut reference = Box::new(Spectrum::ZERO);
+                let mut output = Box::new(Spectrum::ZERO);
+                accumulate(&mut reference, &ring, &ir, head);
+                // SAFETY: this test runs only after detecting AVX.
+                unsafe { accumulate_avx(&mut output, &ring, &ir, head) };
+                for (expected, actual) in reference
+                    .re
+                    .iter()
+                    .chain(&reference.im)
+                    .zip(output.re.iter().chain(&output.im))
+                {
+                    assert_eq!(expected.to_bits(), actual.to_bits());
+                }
+            }
+        }
+    }
 
     #[test]
     fn convolution_bin_scale_and_gain_ramp() {

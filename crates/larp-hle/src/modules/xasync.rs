@@ -842,32 +842,46 @@ pub fn XAsyncBegin(
     let Some(provider) = provider else {
         return E_INVALIDARG;
     };
-    if block.is_null() {
-        return E_INVALIDARG;
-    }
-    let call = Arc::new(Call {
-        provider,
-        context: context as usize,
-        identity: identity as usize,
-        state: Mutex::default(),
-        finished: Condvar::new(),
-    });
-    {
-        let mut calls = lock(&CALLS);
-        if calls.contains_key(&(block as usize)) {
-            return E_INVALIDARG;
-        }
-        let (status, size) = words(block);
-        status.store(E_PENDING as u32 as usize, Ordering::Release);
-        size.store(0, Ordering::Release);
-        calls.insert(block as usize, call.clone());
-    }
+    let call = match reserve_call(block, context, identity, provider, false) {
+        Ok(call) => call,
+        Err(hr) => return hr,
+    };
     // A failed begin fails the call, so the completion routine still runs.
     let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
     if hr < 0 {
         XAsyncComplete(block, hr, 0);
     }
     S_OK
+}
+
+fn reserve_call(
+    block: *mut AsyncBlock,
+    context: *mut c_void,
+    identity: *const c_void,
+    provider: Provider,
+    completing: bool,
+) -> Result<Arc<Call>, HRESULT> {
+    if block.is_null() {
+        return Err(E_INVALIDARG);
+    }
+    let call = Arc::new(Call {
+        provider,
+        context: context as usize,
+        identity: identity as usize,
+        state: Mutex::new(CallState { completing, done: false }),
+        finished: Condvar::new(),
+    });
+    {
+        let mut calls = lock(&CALLS);
+        if calls.contains_key(&(block as usize)) {
+            return Err(E_INVALIDARG);
+        }
+        let (status, size) = words(block);
+        status.store(E_PENDING as u32 as usize, Ordering::Release);
+        size.store(0, Ordering::Release);
+        calls.insert(block as usize, call.clone());
+    }
+    Ok(call)
 }
 
 /// Queues the provider's `DoWork` on the block's work port.
@@ -919,13 +933,6 @@ fn complete_with_context(
 }
 
 fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        // SAFETY: read before the status was published; see below.
-        if let Some(routine) = unsafe { (*block).callback } {
-            routine(block);
-        }
-    }
     if result == E_PENDING {
         return;
     }
@@ -935,6 +942,17 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
             return;
         }
         state.completing = true;
+    }
+    finish_claimed_call(call, block, result, required_size);
+}
+
+fn finish_claimed_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
+    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
+        let block = block.cast::<AsyncBlock>();
+        // SAFETY: read before the status was published; see below.
+        if let Some(routine) = unsafe { (*block).callback } {
+            routine(block);
+        }
     }
     // Read before publishing: once the status is set, the title may free
     // the block.
@@ -977,6 +995,23 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
             _ => task.run(true),
         }
     }
+}
+
+/// Reserve the block before an inline commit. Once admitted, the commit owns
+/// completion so a cancellation cannot publish a result while it is writing.
+pub(super) fn commit_inline(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+    commit: impl FnOnce() -> HRESULT,
+) -> HRESULT {
+    extern "system" fn no_cleanup(_: u32, _: *const ProviderData) -> HRESULT { S_OK }
+    let call = match reserve_call(block, std::ptr::null_mut(), identity, no_cleanup, true) {
+        Ok(call) => call,
+        Err(hr) => return hr,
+    };
+    let hr = commit();
+    finish_claimed_call(call, block, hr, 0);
+    S_OK
 }
 
 pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {

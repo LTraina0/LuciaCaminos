@@ -4,7 +4,6 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::{
@@ -179,13 +178,16 @@ fn dispatch(
 #[test]
 #[ignore = "requires a native Windows D3D12 hardware adapter with persistent identity"]
 fn native_windows_compute_blob_dispatch() {
+    // An opt-in fixture emits the same release probe events as gameplay.
+    // This synthetic PSO exercises a real driver, not the selected title PSO.
+    use super::super::phase;
+    larp_core::logging::init();
+    let trace = phase::Target::new(phase::TARGETS[1]);
     assert!(!host::on_wine(), "this test requires native Windows");
-    // SAFETY: the default adapter selection matches the host, and the DXGI
-    // lookup uses the LUID of that device.
+    // SAFETY: use the same hardware-device selector as gameplay, then the
+    // LUID of that live device to query its driver identity.
     let (device, adapter, desc) = unsafe {
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
-        let device = device.unwrap();
+        let device = host::create_host_device().unwrap();
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
         let adapter: IDXGIAdapter3 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).unwrap();
         let desc = adapter.GetDesc1().unwrap();
@@ -231,7 +233,7 @@ fn native_windows_compute_blob_dispatch() {
     let warm_output = output();
     let expected = std::array::from_fn(|i| 3 * i as u32 + 1);
 
-    let (cold, cold_attempts) = compute_pipeline(&device, &root, &code, &store, &name);
+    let (cold, cold_attempts) = trace.making("make_inline", || compute_pipeline(&device, &root, &code, &store, &name));
     assert_eq!(
         cold_attempts,
         [false],
@@ -252,7 +254,7 @@ fn native_windows_compute_blob_dispatch() {
     drop(store);
 
     let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
-    let (warm, warm_attempts) = compute_pipeline(&device, &root, &code, &store, &name);
+    let (warm, warm_attempts) = trace.making("make_inline", || compute_pipeline(&device, &root, &code, &store, &name));
     assert_eq!(
         warm_attempts,
         [true],

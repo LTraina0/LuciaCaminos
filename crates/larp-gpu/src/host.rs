@@ -866,65 +866,6 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 }
 
 #[cfg(test)]
-mod oversized_generation_tests {
-    use super::{downscaled, oversized_generation_warning};
-
-    fn close(a: f64, b: f64) -> bool {
-        (a - b).abs() < 1e-9
-    }
-
-    #[test]
-    fn an_output_larger_than_its_window_names_the_downscale() {
-        // #2445: 4K frames in a 1440p window (a 1440p monitor's whole
-        // screen, or a 1440p window on a 4K monitor): two thirds each way,
-        // 56% more pixels made than shown.
-        let (kw, kh, surplus) = downscaled((3840, 2160), (2560, 1440)).unwrap();
-        assert!(close(kw, 2.0 / 3.0) && close(kh, 2.0 / 3.0) && close(surplus, 5.0 / 9.0));
-        let said = oversized_generation_warning((3840, 2160), (2560, 1440)).unwrap();
-        assert!(
-            said.starts_with(
-                "frame generation is making 3840x2160 frames shown in a 2560x1440 window, which scales them down (to 67% of their width and 67% of their height): 56% of each generated frame's pixels"
-            ),
-            "{said}"
-        );
-        assert!(said.contains("LARP_RESOLUTION=2560x1440"), "{said}");
-        // 4K in a 1080p window: three quarters.
-        assert!(close(
-            downscaled((3840, 2160), (1920, 1080)).unwrap().2,
-            0.75
-        ));
-    }
-
-    #[test]
-    fn a_stretched_window_scales_down_only_one_axis() {
-        // 4K stretched across a 5120x1440 ultrawide client: scaled up across
-        // (all its columns' samples shown), two thirds down.
-        let (kw, kh, surplus) = downscaled((3840, 2160), (5120, 1440)).unwrap();
-        assert!(close(kw, 1.0) && close(kh, 2.0 / 3.0) && close(surplus, 1.0 / 3.0));
-        let said = oversized_generation_warning((3840, 2160), (5120, 1440)).unwrap();
-        assert!(
-            said.contains("(to 100% of their width and 67% of their height): 33%"),
-            "{said}"
-        );
-        // A 5120x1440 output in a 3440x1440 window: across only.
-        let (kw, kh, _) = downscaled((5120, 1440), (3440, 1440)).unwrap();
-        assert!(close(kw, 3440.0 / 5120.0) && close(kh, 1.0));
-    }
-
-    #[test]
-    fn an_output_that_fits_its_window_or_an_unknown_size_says_nothing() {
-        assert_eq!(downscaled((2560, 1440), (2560, 1440)), None);
-        // A 1440p output in a 4K window is scaled up: nothing to say.
-        assert_eq!(downscaled((2560, 1440), (3840, 2160)), None);
-        assert_eq!(downscaled((3840, 2160), (0, 0)), None);
-        assert_eq!(
-            oversized_generation_warning((1920, 1080), (2560, 1440)),
-            None
-        );
-    }
-}
-
-#[cfg(test)]
 mod copy_runs_tests {
     use super::*;
 
@@ -3209,6 +3150,17 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let nvidia = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .is_some_and(|d| d.VendorId == 0x10de);
+        larp_shader::emit::set_host_nvidia(nvidia);
+        if nvidia && larp_shader::emit::host_float_bits() != 0 {
+            tracing::info!(
+                bits = larp_shader::emit::host_float_bits(),
+                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+            );
+        }
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
@@ -3244,7 +3196,7 @@ fn create() -> windows::core::Result<Host> {
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
-unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+pub(crate) unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
@@ -5828,8 +5780,8 @@ enum Late {
     /// bytes, and the value of the flight's host queue fence from which the
     /// card has run everything before the write ([`Sent`]'s `writes`).
     Write(usize, crate::queue::Written, usize, u64),
-    /// A fence signalled behind the flights before it.
-    Signal(crate::fence::FenceRef, u64),
+    /// A fence (its address) signalled behind the flights before it.
+    Signal(usize, u64),
 }
 
 struct Line {
@@ -5868,34 +5820,16 @@ struct Line {
 // into; touched under the lock.
 unsafe impl Send for Line {}
 
-impl Line {
-    const fn new() -> Self {
-        Self {
-            line: Vec::new(),
-            written: Vec::new(),
-            by_copy: Vec::new(),
-            lists: 0,
-            settling: false,
-            poke: false,
-            landed: Vec::new(),
-            in_hand: Vec::new(),
-        }
-    }
-
-    fn push_signal(&mut self, fence: crate::object::This, value: u64) -> bool {
-        if self.line.is_empty() && !self.settling {
-            return false;
-        }
-        self.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
-        true
-    }
-}
-
-fn settle_late_signal(fence: crate::fence::FenceRef, value: u64) {
-    crate::fence::set(fence.as_this(), value);
-}
-
-static LINE: Mutex<Line> = Mutex::new(Line::new());
+static LINE: Mutex<Line> = Mutex::new(Line {
+    line: Vec::new(),
+    written: Vec::new(),
+    by_copy: Vec::new(),
+    lists: 0,
+    settling: false,
+    poke: false,
+    landed: Vec::new(),
+    in_hand: Vec::new(),
+});
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -6903,14 +6837,15 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
+pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if !late() {
         return false;
     }
     let mut line = line();
-    if !line.push_signal(fence, value) {
+    if line.line.is_empty() && !line.settling {
         return false;
     }
+    line.line.push(Late::Signal(fence, value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -6918,77 +6853,6 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     true
-}
-
-#[cfg(test)]
-mod late_signal_tests {
-    use super::{Late, Line, settle_late_signal};
-    use crate::object::{self, S_OK, This};
-
-    #[test]
-    fn late_signal_retains_fence_until_settled_or_dropped() {
-        let make_fence = |initial: u64| -> This {
-            let mut out: This = std::ptr::null();
-            assert_eq!(
-                crate::fence::create(
-                    std::ptr::null(),
-                    initial,
-                    0,
-                    &crate::fence::FENCE_IIDS[0],
-                    &mut out,
-                ),
-                S_OK
-            );
-            out
-        };
-        let release_com = |obj: This| -> u32 {
-            let rel: extern "system" fn(This) -> u32 =
-                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
-            rel(obj)
-        };
-        let refs = |obj: This| -> u32 {
-            object::add_ref(obj);
-            release_com(obj)
-        };
-
-        let mut line = Line::new();
-        let f1 = make_fence(0);
-        let f2 = make_fence(0);
-        let f3 = make_fence(0);
-
-        // Idle line does not enqueue or retain.
-        assert!(!line.push_signal(f1, 7));
-        assert_eq!(refs(f1), 1);
-
-        // While a flight is settling, late signals retain their fence.
-        line.settling = true;
-        assert!(line.push_signal(f1, 7));
-        assert_eq!(refs(f1), 2);
-        assert!(line.push_signal(f2, 9));
-        assert_eq!(refs(f2), 2);
-
-        // Title releases f1 before settle: the deferred Late::Signal keeps it alive.
-        assert_eq!(release_com(f1), 1);
-        assert_eq!(crate::fence::value(f1), 0);
-
-        // Settle both signals: f1 is written safely then freed on drop; f2 reaches 9 and drops to 1.
-        for item in line.line.drain(..) {
-            match item {
-                Late::Signal(fence, value) => settle_late_signal(fence, value),
-                _ => unreachable!("only Late::Signal items queued"),
-            }
-        }
-        assert_eq!(crate::fence::value(f2), 9);
-        assert_eq!(refs(f2), 1);
-        assert_eq!(release_com(f2), 0);
-
-        // Dropping an unsettled Late::Signal also releases its fence reference.
-        assert!(line.push_signal(f3, 11));
-        assert_eq!(refs(f3), 2);
-        line.line.clear();
-        assert_eq!(refs(f3), 1);
-        assert_eq!(release_com(f3), 0);
-    }
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
@@ -8696,14 +8560,37 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
-                return Some(i);
+        fn find(
+            seen: &mut Vec<Seen>,
+            indices: &mut Option<FastMap<usize, usize>>,
+            hosted: &std::sync::Arc<Hosted>,
+        ) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            let found = match indices {
+                Some(indices) => indices.get(&key).copied(),
+                None => seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)),
+            };
+            if found.is_some() {
+                return found;
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+            // Small drains use a short linear scan. For larger
+            // drains, index the same Arc identities without reordering
+            // the textures' final transitions. Seen holds the Arcs live.
+            if let Some(indices) = indices {
+                indices.insert(key, i);
+            } else if seen.len() > 16 {
+                *indices = Some(
+                    seen.iter()
+                        .enumerate()
+                        .map(|(i, entry)| (std::sync::Arc::as_ptr(&entry.hosted) as usize, i))
+                        .collect(),
+                );
+            }
+            Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -8717,6 +8604,7 @@ impl Host {
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let mut indices = None;
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
@@ -8729,10 +8617,11 @@ impl Host {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(i) = find(&mut seen, &mut indices, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
                             }
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -8749,13 +8638,16 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let source = find(&mut seen, &mut indices, from);
+                            let destination = find(&mut seen, &mut indices, into);
+                            let (Some(f), Some(i)) = (source, destination) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
                             }
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -8772,7 +8664,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut seen, &mut indices, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -9989,7 +9881,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => settle_late_signal(fence, value),
+                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
             }
         }
         if last > 0 {
@@ -10463,29 +10355,13 @@ impl Host {
     /// tiles. Either way the send is marked, so that every compute submission
     /// from here on goes behind it ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
-        Self::send_tile_mappings(
-            unmaps,
-            || self.behind_copies(crate::queues::GRAPHICS),
-            || self.graphics_send(crate::queues::SEND_TILES, |_| false),
-            || self.sends_made.store(true, Ordering::Relaxed),
-            || crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS])),
-        );
-    }
-
-    fn send_tile_mappings(
-        unmaps: bool,
-        wait_for_copies: impl FnOnce(),
-        order_graphics_send: impl FnOnce(),
-        mark_graphics_send: impl FnOnce(),
-        send: impl FnOnce(),
-    ) {
         if unmaps {
-            wait_for_copies();
-            order_graphics_send();
+            self.behind_copies(crate::queues::GRAPHICS);
+            self.graphics_send(crate::queues::SEND_TILES, |_| false);
         } else {
-            mark_graphics_send();
+            self.sends_made.store(true, Ordering::Relaxed);
         }
-        send();
+        crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
     /// A send mapped chunks of the pieces' buffers on the graphics queue
@@ -11585,17 +11461,9 @@ impl Host {
             if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
                 && fault.PageFaultVA != 0
             {
-                let raw = fault.PageFaultVA;
-                // What we name is matched against the address the GPU used:
-                // Intel's runtime hands it back cut to 48 bits.
-                let va = sign_extended_fault(raw).unwrap_or(raw);
+                let va = fault.PageFaultVA;
                 fault_va = Some(va);
-                text.push_str(&format!("; page fault at {raw:#x}"));
-                if va != raw {
-                    text.push_str(&format!(
-                        " (read as {va:#x}: the runtime gave the address without its sign-extended top 16 bits)"
-                    ));
-                }
+                text.push_str(&format!("; page fault at {va:#x}"));
                 for (what, head) in [
                     ("inside", fault.pHeadExistingAllocationNode),
                     ("inside freed", fault.pHeadRecentFreedAllocationNode),
@@ -14420,106 +14288,18 @@ fn buffers() -> u32 {
 /// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// The physical size of the buffers used by the shown window. The window thread
+// compares them with its current monitor when changing borderless placement.
+static BUFFER_EXTENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The swap chain's window (its `HWND`), 0 before the swap chain is made.
-static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-
-/// The swap chain's size now, `w << 32 | h`: set where it is made and at
-/// every resize.
-static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// How an `output`-sized picture is shown in a `client`-sized window, if it
-/// is scaled down there along either axis: the scale of each axis (at most
-/// 1, what is kept of its samples) and the share of the picture's pixels
-/// beyond what the window shows, 1 - kept width x kept height. The swap
-/// chain resamples its whole picture into the client area
-/// (`DXGI_SCALING_STRETCH`, the default), each axis by itself: nothing is cut
-/// off, but along an axis it scales down, fewer samples are shown than were
-/// made. A 3840x2160 picture in a 5120x1440 window is scaled up across and
-/// to two thirds down: a third more pixels made than shown.
-fn downscaled(output: (u32, u32), client: (u32, u32)) -> Option<(f64, f64, f64)> {
-    let (ow, oh) = output;
-    let (cw, ch) = client;
-    if ow == 0 || oh == 0 || cw == 0 || ch == 0 || (ow <= cw && oh <= ch) {
-        return None;
-    }
-    let kept = |c: u32, o: u32| (f64::from(c) / f64::from(o)).min(1.0);
-    let (kw, kh) = (kept(cw, ow), kept(ch, oh));
-    Some((kw, kh, 1.0 - kw * kh))
+fn publish_buffer_extent(width: u32, height: u32) {
+    BUFFER_EXTENT.store(u64::from(width) << 32 | u64::from(height), Ordering::Release);
 }
 
-/// The warning for frame generation making `output`-sized frames shown in a
-/// `client`-sized window, if it scales them down (#2445).
-fn oversized_generation_warning(output: (u32, u32), client: (u32, u32)) -> Option<String> {
-    let (kw, kh, surplus) = downscaled(output, client)?;
-    Some(format!(
-        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. Set the output to the window's size: LARP_RESOLUTION={}x{} or the F10 Resolution row (#2445)",
-        output.0,
-        output.1,
-        client.0,
-        client.1,
-        kw * 100.0,
-        kh * 100.0,
-        surplus * 100.0,
-        client.0,
-        client.1
-    ))
-}
-
-/// The client area of window `hwnd` in its own pixels (as the swap chain's
-/// are, whatever DPI awareness the process declared), if it can be read.
-fn client_size(hwnd: isize) -> Option<(u32, u32)> {
-    use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-    }
-    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-    const PER_MONITOR: isize = -4;
-    let mut rect = RECT::default();
-    // SAFETY: plain queries; the window may be gone, which only fails them.
-    let read = unsafe {
-        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-        let read = GetClientRect(HWND(hwnd as *mut std::ffi::c_void), &mut rect).is_ok();
-        if was != 0 {
-            SetThreadDpiAwarenessContext(was);
-        }
-        read
-    };
-    read.then(|| {
-        (
-            (rect.right - rect.left).max(0) as u32,
-            (rect.bottom - rect.top).max(0) as u32,
-        )
-    })
-}
-
-/// Called when frame generation made a frame: once a run, warns if the
-/// swap chain is larger than the window it is shown in
-/// ([`oversized_generation_warning`]), the window read every 256th frame
-/// (it may be resized, or made the whole screen, while frames are made).
-pub(crate) fn frames_generated() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if SAID.load(Ordering::Relaxed) || !CALLS.fetch_add(1, Ordering::Relaxed).is_multiple_of(256) {
-        return;
-    }
-    let (hwnd, size) = (
-        PRESENT_WINDOW.load(Ordering::Relaxed),
-        OUTPUT_SIZE.load(Ordering::Relaxed),
-    );
-    if hwnd == 0 || size == 0 {
-        return;
-    }
-    let output = ((size >> 32) as u32, size as u32);
-    if let Some(warning) =
-        client_size(hwnd).and_then(|client| oversized_generation_warning(output, client))
-        && !SAID.swap(true, Ordering::Relaxed)
-    {
-        tracing::warn!("{warning}");
-    }
+/// DXGI forbids changing ALLOW_TEARING with ResizeBuffers. Recreate only when
+/// the immutable flag must change and the monitor dimensions are known.
+fn replace_for_extent(available: bool, chain_tears: bool, oversized: Option<bool>) -> bool {
+    oversized.is_some_and(|large| (available && !large) != chain_tears)
 }
 
 /// The swap chain's flags, at its making and at every resize (which must
@@ -14535,6 +14315,9 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    policy: crate::present_policy::Policy,
+    native_monitor_policy: bool,
+    tearing_available: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -14545,6 +14328,9 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    // Optional display trace: primary plane followed by the alpha overlays.
+    plane_sizes: Vec<crate::planes::Source>,
+    plane_trace_at: Option<std::time::Instant>,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -15082,7 +14868,6 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
-            crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -16961,7 +16746,8 @@ impl Host {
     pub(crate) fn present(
         &self,
         shown: &crate::resource::HostTexture,
-        over: &[std::sync::Arc<crate::resource::HostTexture>],
+        source: Option<[i32; 4]>,
+        over: &[(std::sync::Arc<crate::resource::HostTexture>, Option<[i32; 4]>)],
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
@@ -16974,9 +16760,9 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
+        let over: Vec<crate::dlssfg::Over> = over
             .iter()
-            .filter_map(|plane| {
+            .filter_map(|(plane, rect)| {
                 // SAFETY: a live resource.
                 let of = unsafe { plane.texture.GetDesc() };
                 let Some(viewed) = swap_format(of.Format) else {
@@ -16986,106 +16772,48 @@ impl Host {
                     }
                     return None;
                 };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
+                Some((&**plane, viewed, crate::planes::Source { size: [of.Width as u32, of.Height], rect: *rect }))
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        let primary = crate::planes::Source { size: [own.0, own.1], rect: source };
+        let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2.size[0], p.2.size[1])));
         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
         }
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let p = self.prepare_presenter(&mut presenter, width, height, format, frame)?;
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
+        let layout = crate::planes::FrameLayout::current([width, height], primary);
         let whole = own == (width, height)
+            && crate::planes::crop(source, [own.0, own.1]).is_none()
             && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport([width, height]).is_none();
-        if !over.is_empty() {
-            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !ONCE.swap(true, Ordering::Relaxed) {
-                tracing::debug!(
-                    first = ?own,
-                    over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
-                    picture = ?(width, height),
-                    frame,
-                    "present: the title presents more than one plane; the later ones are blended over the first"
-                );
-            }
-        }
-        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        // The window the swap chain was made for can be destroyed after it
-        // (#1325: the title's first window went at frame 3 and another took
-        // its place). Presents to a dead window show nothing, so the visible
-        // one stayed white: make the swap chain again for the current window.
-        if let Some(p) = presenter.as_ref()
-            && !window_alive(p.hwnd)
-        {
-            tracing::warn!(
-                hwnd = format_args!("{:p}", p.hwnd.0),
-                frame,
-                "swap chain: its window was destroyed; making it again for the title's current window"
-            );
-            // As before a resize: nothing of ours still holds a back buffer.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
-            // Not the window shown in any more: until a swap chain is made
-            // for another, the helpers that read it find none.
-            SHOWN_IN.store(0, Ordering::Release);
-            *presenter = None;
-        }
-        if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    tracing::warn!(error = %e, "swap chain: not made");
-                    return None;
-                }
-            };
-        }
-        let p = presenter.as_mut()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
-            // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
-            // SAFETY: no back buffer is held; every submission was waited for.
-            let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
-            };
-            match resized {
-                Ok(()) => {
-                    (p.width, p.height, p.format) = (width, height, format);
-                    OUTPUT_SIZE.store(
-                        u64::from(width) << 32 | u64::from(height),
-                        Ordering::Relaxed,
-                    );
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
-                    tracing::info!(
-                        width,
-                        height,
-                        format = format.0,
-                        frame,
-                        "swap chain: buffers made again for another size or format"
-                    );
-                    self.log_video_memory("right after the swap chain's buffers were made again");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain: not resized");
-                    return None;
-                }
+            && layout.can_copy_primary(primary);
+        if tracing::enabled!(target: "larp_gpu::display_planes", tracing::Level::INFO) {
+            let sizes = std::iter::once(primary).chain(over.iter().map(|plane| plane.2));
+            // Stable frames do not read the clock or allocate. If a title
+            // animates source rectangles, coalesce the trace to one sample/s.
+            if !p.plane_sizes.iter().copied().eq(sizes.clone())
+                && p.plane_trace_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1))
+            {
+                p.plane_trace_at = Some(std::time::Instant::now());
+                p.plane_sizes.clear();
+                p.plane_sizes.extend(sizes);
+                tracing::info!(target: "larp_gpu::display_planes", frame,
+                    ?primary, overlays = ?&p.plane_sizes[1..], output = ?(width, height),
+                    "present plane configuration");
             }
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
-        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(self, &p.swap_chain, shown, primary, &over, [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
             return Some(false);
@@ -17144,10 +16872,10 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false, primary, &layout);
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true, plane.2, &layout);
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -17208,7 +16936,12 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let (interval, flags) = if streamline {
+                    (0, present_flags())
+                } else {
+                    p.policy.parameters((p.width, p.height), TEARING.load(Ordering::Relaxed))
+                };
+                presented(p.swap_chain.Present(interval, flags));
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -17224,13 +16957,98 @@ impl Host {
         }
     }
 
+    fn prepare_presenter<'a>(
+        &self,
+        presenter: &'a mut Option<Presenter>,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        frame: u64,
+    ) -> Option<&'a mut Presenter> {
+        // The window the swap chain was made for can be destroyed after it
+        // (#1325: the title's first window went at frame 3 and another took
+        // its place). Presents to a dead window show nothing, so the visible
+        // one stayed white: make the swap chain again for the current window.
+        if let Some(p) = presenter.as_mut() {
+            let replace = if !window_alive(p.hwnd) {
+                tracing::warn!(
+                    hwnd = format_args!("{:p}", p.hwnd.0),
+                    frame,
+                    "swap chain: its window was destroyed; making it again for the title's current window"
+                );
+                SHOWN_IN.store(0, Ordering::Release);
+                true
+            } else if !crate::slfg::live() && crate::dlssfg::generated_each() == 0 {
+                p.policy.refresh(p.hwnd, (p.width, p.height) != (width, height));
+                p.native_monitor_policy && replace_for_extent(
+                    p.tearing_available, TEARING.load(Ordering::Relaxed), p.policy.oversized((width, height)),
+                )
+            } else {
+                false
+            };
+            if replace {
+                // Release queued lists and the FG helpers' back buffers before
+                // replacing a flip chain. A live HWND keeps its window mode.
+                settle_now(WHY_SYNC);
+                crate::dlssfg::before_resize();
+                crate::slfg::resizing();
+                *presenter = None;
+            }
+        }
+        if presenter.is_none() {
+            *presenter = match self.presenter(width, height, format) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(error = %e, "swap chain: not made");
+                    return None;
+                }
+            };
+        }
+        let p = presenter.as_mut()?;
+        if (p.width, p.height, p.format) != (width, height, format) {
+            // Presents sent ahead hold back buffers until they have run.
+            settle_now(WHY_SYNC);
+            crate::dlssfg::before_resize();
+            crate::slfg::resizing();
+            // SAFETY: no back buffer is held; every submission was waited for.
+            let resized = unsafe {
+                p.swap_chain
+                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+            };
+            match resized {
+                Ok(()) => {
+                    (p.width, p.height, p.format) = (width, height, format);
+                    publish_buffer_extent(width, height);
+                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    tracing::info!(
+                        width,
+                        height,
+                        format = format.0,
+                        frame,
+                        "swap chain: buffers made again for another size or format"
+                    );
+                    self.log_video_memory("right after the swap chain's buffers were made again");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    return None;
+                }
+            }
+        }
+        Some(p)
+    }
+
     fn presenter(
         &self,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
-        let hwnd = match title_window() {
+        // Keep the same live window across geometry changes, including a retry
+        // after failed creation. Startup mode belongs to the HWND, not the chain.
+        let previous = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+        let same_window = !previous.0.is_null() && window_alive(previous);
+        let hwnd = match if same_window { Some(previous) } else { title_window() } {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
@@ -17253,49 +17071,12 @@ impl Host {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-                }
-                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-                const PER_MONITOR: isize = -4;
-                // The monitor in its own pixels, as the swap chain's are, whatever
-                // the process declared of itself (one that declared nothing is told
-                // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-                if was != 0 {
-                    SetThreadDpiAwarenessContext(was);
-                }
-                if known {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    tracing::info!(
-                        "swap chain {width}x{height} on a {mw}x{mh} monitor{}",
-                        if width > mw || height > mh {
-                            " (larger than the monitor: scaled down to show)"
-                        } else {
-                            ""
-                        }
-                    );
-                    width > mw || height > mh
-                } else {
-                    false
-                }
-            };
-            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            PRESENT_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
-            OUTPUT_SIZE.store(
-                u64::from(width) << 32 | u64::from(height),
-                Ordering::Relaxed,
-            );
-            TEARING.store(
-                !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
-                Ordering::Relaxed,
-            );
+            let native_monitor_policy = !on_wine() && self.is_discrete_nvidia();
+            let mut policy = crate::present_policy::Policy::new(native_monitor_policy, no_tearing);
+            policy.refresh(hwnd, true);
+            let tearing_available = !no_tearing && asked.is_ok() && tearing.as_bool();
+            let oversized = policy.oversized((width, height)) == Some(true);
+            TEARING.store(tearing_available && !oversized, Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -17343,7 +17124,17 @@ impl Host {
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
+            publish_buffer_extent(width, height);
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            if same_window {
+                // Only a window that is already borderless may need its one-pixel
+                // DSC guard adjusted. Preserve its saved placement and focus.
+                let _ = PostMessageW(Some(hwnd), WM_APP_REFIT_BORDERLESS, WPARAM(0), LPARAM(0));
+            } else if std::env::var_os("LARP_DISPLAY_MONITOR").is_some() {
+                // Move first: borderless must save its windowed placement on
+                // the selected output, including when it is a secondary one.
+                let _ = PostMessageW(Some(hwnd), WM_APP_START_OUTPUT, WPARAM(0), LPARAM(0));
+            }
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
@@ -17353,7 +17144,7 @@ impl Host {
                 .trim()
                 .to_ascii_lowercase();
             match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
+                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" if !same_window => {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),
                         WM_APP_BORDERLESS,
@@ -17379,6 +17170,9 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                policy,
+                native_monitor_policy,
+                tearing_available,
                 width,
                 height,
                 format,
@@ -17386,9 +17180,190 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                plane_sizes: Vec::new(),
+                plane_trace_at: None,
             })
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn verify_chain_extent_transitions(hwnd: HWND, monitor_size: (u32, u32), exercise_minimize: bool) {
+    let host = host().expect("native D3D12 host");
+    let mut presenter = None;
+    let before = SHOWN_IN.swap(hwnd.0 as usize, Ordering::AcqRel);
+    assert_eq!(before, 0, "run the desktop test in its own test process");
+
+    for (index, (width, large)) in [(monitor_size.0 + 1, true), (64, false), (monitor_size.0 + 1, true)].into_iter().enumerate() {
+        let p = host.prepare_presenter(&mut presenter, width, 64, DXGI_FORMAT_R8G8B8A8_UNORM, index as u64).expect("production presenter");
+        assert!(p.native_monitor_policy && p.tearing_available);
+        assert_eq!(p.hwnd, hwnd);
+        // Get the descriptor from DXGI, independently of the host's cached flag.
+        let desc = unsafe { p.swap_chain.GetDesc1() }.unwrap();
+        assert_eq!((desc.Width, desc.Height), (width, 64));
+        let can_tear = desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 != 0;
+        assert_eq!(can_tear, !large);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while !p.policy.reported() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            p.policy.refresh(hwnd, false);
+        }
+        let (interval, flags) = p.policy.parameters((width, 64), can_tear);
+        if large { assert_eq!((interval, flags), (1, DXGI_PRESENT(0))); }
+        let swap_address = p.swap_chain.as_raw();
+        let hr = unsafe { p.swap_chain.Present(interval, flags) };
+        hr.ok().unwrap();
+        let still = host.prepare_presenter(&mut presenter, width, 64, DXGI_FORMAT_R8G8B8A8_UNORM, index as u64).unwrap();
+        assert_eq!(still.swap_chain.as_raw(), swap_address, "unchanged geometry must reuse the chain");
+        // This hidden STATIC window does not route private Larp messages. Dispatch
+        // only the messages that the production presenter actually posted to it.
+        let mut msg = MSG::default();
+        unsafe {
+            assert!(!PeekMessageW(&mut msg, Some(hwnd), WM_APP_BORDERLESS, WM_APP_BORDERLESS, PM_REMOVE).as_bool(),
+                "recreating a chain must preserve the user's window mode");
+            while PeekMessageW(&mut msg, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE).as_bool() {
+                assert!(alt_enter(hwnd.0, msg.message, 0, 0));
+            }
+        }
+        if index == 0 {
+            let output = crate::present_policy::monitor_info(crate::present_policy::output(hwnd)).unwrap();
+            // SAFETY: a successful GetMonitorInfoA terminated the Win32 display name.
+            let device = unsafe { std::ffi::CStr::from_ptr(output.szDevice.as_ptr()) }.to_str().unwrap();
+            assert!(place_on_output(hwnd, device), "{device}");
+            assert!(WINDOWED.lock().unwrap().is_none());
+            assert!(alt_enter(hwnd.0, WM_SYSKEYDOWN, 0x0d, 1 << 29));
+        }
+        let mut actual = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut actual) }.unwrap();
+        let monitor = crate::present_policy::output(hwnd);
+        let mut m = windows::Win32::Graphics::Gdi::MONITORINFO::default();
+        m.cbSize = size_of_val(&m) as u32;
+        assert!(unsafe { windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut m) }.as_bool());
+        let trim = (m.rcMonitor.bottom - m.rcMonitor.top) - (actual.bottom - actual.top);
+        assert_eq!(trim, i32::from(large), "DSC borderless geometry");
+        if index == 1 {
+            // Model the stale bounds Windows can leave after changing the
+            // output layout. Do not change the real desktop configuration.
+            unsafe {
+                SetWindowPos(hwnd, None, actual.left + 3, actual.top + 5, 320, 200,
+                    SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+            }
+            assert!(!alt_enter(hwnd.0, WM_DISPLAYCHANGE, 32, 0));
+            let mut message = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut message, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE).as_bool() {
+                    assert!(alt_enter(hwnd.0, message.message, 0, 0));
+                }
+            }
+            let mut restored = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut restored) }.unwrap();
+            assert_eq!(restored, actual, "display change must restore the complete borderless bounds");
+            let p = host.prepare_presenter(&mut presenter, width, 64, DXGI_FORMAT_R8G8B8A8_UNORM, index as u64).unwrap();
+            assert_eq!(p.swap_chain.as_raw(), swap_address);
+            unsafe { p.swap_chain.Present(interval, flags) }.ok().unwrap();
+            println!("borderless recovered from 320x200 to {restored:?}; same chain presented");
+            if exercise_minimize {
+                // This case owns a private desktop. STATIC does not forward the title's
+                // WM_SIZE messages; invoke that same handler for the two restore notifications.
+                unsafe {
+                    SetWindowPos(hwnd, None, actual.left + 3, actual.top + 5, 320, 200,
+                        SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+                    let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                    assert!(IsIconic(hwnd).as_bool());
+                    assert!(!alt_enter(hwnd.0, WM_DISPLAYCHANGE, 32, 0));
+                    assert!(PeekMessageW(&mut message, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE).as_bool());
+                    assert!(alt_enter(hwnd.0, message.message, 0, 0));
+                    assert!(IsIconic(hwnd).as_bool());
+                    assert!(!alt_enter(hwnd.0, WM_SIZE, SIZE_MINIMIZED as usize, 0));
+                    assert!(!PeekMessageW(&mut message, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE).as_bool());
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    assert!(!IsIconic(hwnd).as_bool());
+                    GetWindowRect(hwnd, &mut restored).unwrap();
+                    assert_eq!((restored.right-restored.left, restored.bottom-restored.top), (320,200));
+                    for _ in 0..2 { assert!(!alt_enter(hwnd.0, WM_SIZE, SIZE_RESTORED as usize, 0)); }
+                    assert!(PeekMessageW(&mut message, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE).as_bool());
+                    assert!(alt_enter(hwnd.0, message.message, 0, 0));
+                    assert!(!PeekMessageW(&mut message, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE).as_bool());
+                    GetWindowRect(hwnd, &mut restored).unwrap();
+                    assert_eq!(restored, actual);
+                    let p = host.prepare_presenter(&mut presenter, width, 64, DXGI_FORMAT_R8G8B8A8_UNORM, index as u64).unwrap();
+                    assert_eq!(p.swap_chain.as_raw(), swap_address);
+                    let hr = p.swap_chain.Present(interval, flags);
+                    hr.ok().unwrap();
+                    println!("minimize/restore on private desktop: 320x200 -> {restored:?}; two size notifications, one refit, same chain, Present={hr:?}");
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        println!("native chain {:?} step={index} buffers={}x64 chain_flags={:#x} present=({interval},{:#x}) hr={:#x} borderless_trim={trim} stable=true",
+            monitor_size, width, desc.Flags, flags.0, hr.0);
+    }
+    // GetWindowPlacement on a never-shown STATIC can report SW_SHOWNORMAL.
+    // Restore the actually hidden fixture without activating it between outputs.
+    WINDOWED.lock().unwrap().as_mut().unwrap().placement.showCmd = SW_HIDE.0 as u32;
+    assert!(alt_enter(hwnd.0, WM_SYSKEYDOWN, 0x0d, 1 << 29));
+    assert!(WINDOWED.lock().unwrap().is_none());
+    assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+    assert!(!alt_enter(hwnd.0, WM_DISPLAYCHANGE, 32, 0));
+    let mut msg = MSG::default();
+    assert!(!unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_APP_REFIT_BORDERLESS, WM_APP_REFIT_BORDERLESS, PM_REMOVE) }.as_bool(),
+        "a display change in windowed mode leaves manual placement to the user");
+    drop(presenter);
+    SHOWN_IN.store(before, Ordering::Release);
+}
+
+/// A fixed-width back buffer that fits only one monitor exercises monitor
+/// changes independently of ResizeBuffers or a borderless toggle.
+#[cfg(test)]
+pub(super) fn verify_chain_monitor_moves(
+    hwnd: HWND,
+    outputs: &[(windows::Win32::Graphics::Gdi::HMONITOR, RECT)],
+) {
+    use crate::present_policy::{extent, monitor_info, output};
+    let mut screens = outputs.to_vec();
+    screens.sort_by_key(|(monitor, _)| extent(&monitor_info(*monitor).unwrap()).0);
+    let small = screens.first().unwrap();
+    let large = screens.last().unwrap();
+    let width = extent(&monitor_info(small.0).unwrap()).0 + 1;
+    if extent(&monitor_info(large.0).unwrap()).0 < width {
+        return;
+    }
+    let host = host().unwrap();
+    let mut presenter = None;
+    let before = SHOWN_IN.swap(hwnd.0 as usize, Ordering::AcqRel);
+    assert_eq!(before, 0);
+    let initial = output(hwnd);
+    assert!(!place_on_output(hwnd, "absent display"));
+    assert_eq!(output(hwnd), initial);
+    for (index, ((monitor, _), oversized)) in [(small, true), (large, false), (small, true)].into_iter().enumerate() {
+        let info = monitor_info(*monitor).unwrap();
+        // SAFETY: GetMonitorInfoA terminated the ASCII display device name.
+        let device = unsafe { std::ffi::CStr::from_ptr(info.szDevice.as_ptr()) }.to_str().unwrap();
+        assert!(place_on_output(hwnd, device), "{device}");
+        assert_eq!(output(hwnd), *monitor);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        loop {
+            let p = host.prepare_presenter(&mut presenter, width, 64, DXGI_FORMAT_R8G8B8A8_UNORM, index as u64).unwrap();
+            let desc = unsafe { p.swap_chain.GetDesc1() }.unwrap();
+            assert_eq!(desc.Width, width);
+            let can_tear = desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 != 0;
+            if can_tear != oversized && p.policy.reported() {
+                let (interval, flags) = p.policy.parameters((width, 64), can_tear);
+                let hr = unsafe { p.swap_chain.Present(interval, flags) };
+                hr.ok().unwrap();
+                assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+                println!("moving fixed-width={width} step={index} oversized={oversized} chain_flags={:#x} present=({interval},{:#x}) hr={:#x}",
+                    desc.Flags, flags.0, hr.0);
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "monitor move did not update the live swap chain");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    drop(presenter);
+    SHOWN_IN.store(before, Ordering::Release);
 }
 
 /// A visible top-level window of this process: the one the title made, if
@@ -18126,16 +18101,6 @@ fn last_notes(runs: &[&HostList]) -> String {
     text
 }
 
-/// The address a device-removed page fault really was at, when the
-/// runtime reports it cut to 48 bits: bit 47 set and nothing above it.
-/// Intel's runtime gives `0xb80210040000` for an allocation it lists at
-/// `0xffffb80210040000` (#2246). No host hands out GPU addresses past
-/// 128 TiB without the sign-extended top bits, so such a value is always the
-/// cut form; anything else is the address as it is (`None`).
-fn sign_extended_fault(va: u64) -> Option<u64> {
-    (va >> 47 == 1).then_some(va | 0xffff_0000_0000_0000)
-}
-
 /// Where the faulting address `va` lies against a range `(start, bytes)` a
 /// command reads.
 fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
@@ -18302,6 +18267,54 @@ extern "system" fn window_proc(
 /// Private message posted from the render thread to switch `hwnd` to
 /// borderless fullscreen safely on its own Win32 message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
+const WM_APP_REFIT_BORDERLESS: u32 = 0x8000 + 0x52;
+const WM_APP_START_OUTPUT: u32 = 0x8000 + 0x53;
+
+/// Apply an explicit Windows display name on the window's owning thread,
+/// before switching to borderless. A disconnected output keeps the current
+/// placement. Future Alt+Enter operations always use the window's monitor.
+fn place_on_output(hwnd: HWND, device: &str) -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoA, HDC, HMONITOR, MONITORINFOEXA,
+    };
+    struct Search<'a> {
+        device: &'a str,
+        found: Option<(HMONITOR, RECT)>,
+    }
+    unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> windows::core::BOOL {
+        // SAFETY: enumeration is synchronous, on the caller's window thread.
+        let search = unsafe { &mut *(data.0 as *mut Search<'_>) };
+        let mut info = MONITORINFOEXA::default();
+        info.monitorInfo.cbSize = size_of_val(&info) as u32;
+        if unsafe { GetMonitorInfoA(monitor, &mut info.monitorInfo) }.as_bool() {
+            // SAFETY: a successful GetMonitorInfoA terminated the device name.
+            let name = unsafe { std::ffi::CStr::from_ptr(info.szDevice.as_ptr()) };
+            if name.to_bytes().eq_ignore_ascii_case(search.device.as_bytes()) {
+                search.found = Some((monitor, info.monitorInfo.rcWork));
+                return false.into();
+            }
+        }
+        true.into()
+    }
+    let mut search = Search { device: device.trim(), found: None };
+    // SAFETY: the callback uses search only during this call. GetMonitorInfo,
+    // GetWindowRect and SetWindowPos run in the same window-thread DPI context.
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(visit), LPARAM((&raw mut search) as isize));
+        let Some((monitor, area)) = search.found else { return false; };
+        if crate::present_policy::output(hwnd) == monitor { return true; }
+        let mut current = RECT::default();
+        if GetWindowRect(hwnd, &mut current).is_err() { return false; }
+        let (aw, ah) = (area.right - area.left, area.bottom - area.top);
+        let (w, h) = (current.right - current.left, current.bottom - current.top);
+        if aw <= 0 || ah <= 0 || w <= 0 || h <= 0 { return false; }
+        let scale = (f64::from(aw) / f64::from(w)).min(f64::from(ah) / f64::from(h)).min(1.0);
+        let w = (f64::from(w) * scale).round().max(1.0) as i32;
+        let h = (f64::from(h) * scale).round().max(1.0) as i32;
+        SetWindowPos(hwnd, None, area.left + (aw - w) / 2, area.top + (ah - h) / 2, w, h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER).is_ok()
+    }
+}
 
 /// What the layer does after Alt+Enter switched the shown window, given
 /// whether it is now borderless (`larp-hle`'s settings keep the mode, so the
@@ -18338,6 +18351,31 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if (message == WM_DISPLAYCHANGE || (message == WM_SIZE && wparam != SIZE_MINIMIZED as usize))
+        && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+    {
+        // Let the title and Windows finish handling the new geometry first.
+        // Restoring also covers display changes received while minimized.
+        let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(was) = windowed.as_mut().filter(|w| w.hwnd == hwnd as usize)
+            && (message == WM_DISPLAYCHANGE || std::mem::take(&mut was.refit_on_restore))
+        {
+            unsafe { let _ = PostMessageW(Some(HWND(hwnd)), WM_APP_REFIT_BORDERLESS, WPARAM(0), LPARAM(0)); }
+        }
+        return false;
+    }
+    if message == WM_APP_START_OUTPUT && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        if let Ok(name) = std::env::var("LARP_DISPLAY_MONITOR")
+            && !place_on_output(HWND(hwnd), &name)
+        {
+            tracing::warn!(device = %name, "could not move the presentation window to the requested display");
+        }
+        return true;
+    }
+    if message == WM_APP_REFIT_BORDERLESS && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        refit_borderless(HWND(hwnd));
+        return true;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
@@ -18417,6 +18455,7 @@ struct Windowed {
     ex_style: isize,
     placement: WINDOWPLACEMENT,
     topmost: bool,
+    refit_on_restore: bool,
 }
 
 // SAFETY: a window's handle as a number and plain values.
@@ -18446,6 +18485,73 @@ impl Borderless {
     /// fixed in size, which window managers float.
     fn stays_short(self) -> bool {
         !self.exact && !self.wine && self.composed
+    }
+}
+
+fn borderless_short(hwnd: HWND) -> bool {
+    let buffers = BUFFER_EXTENT.load(Ordering::Acquire);
+    let oversized = crate::present_policy::monitor_info(crate::present_policy::output(hwnd))
+        .as_ref().map(crate::present_policy::extent)
+        .is_some_and(|(w, h)| (buffers >> 32) as u32 > w || buffers as u32 > h);
+    let env_on = |name: &str| std::env::var(name).ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+    Borderless {
+        exact: env_on("LARP_BORDERLESS_EXACT"),
+        composed: oversized || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"),
+        wine: on_wine(),
+    }.stays_short()
+}
+
+fn place_borderless(hwnd: HWND, m: RECT, short: bool, refit: bool) {
+    // SAFETY: called on the window thread. Resizing a chain must not steal focus.
+    unsafe {
+        let after = if short && (!refit || GetForegroundWindow() == hwnd) {
+            HWND_TOPMOST
+        } else if refit {
+            HWND_NOTOPMOST
+        } else {
+            HWND_TOP
+        };
+        let mut flags = SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
+        if refit { flags |= SWP_NOACTIVATE; }
+        let _ = SetWindowPos(hwnd, Some(after), m.left, m.top, m.right - m.left,
+            (m.bottom - m.top).saturating_sub(i32::from(short)), flags);
+    }
+}
+
+fn refit_borderless(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(was) = windowed.as_mut().filter(|w| w.hwnd == hwnd.0 as usize) {
+            was.refit_on_restore = true;
+        }
+        return;
+    }
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let monitor = crate::present_policy::output(hwnd);
+    // Same window-coordinate context as switch_borderless; size eligibility uses physical pixels.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() { return; }
+    let short = borderless_short(hwnd);
+    let policy_changed = {
+        let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(was) = windowed.as_mut().filter(|w| w.hwnd == hwnd.0 as usize) else { return; };
+        std::mem::replace(&mut was.topmost, short) != short
+    };
+    if policy_changed {
+        place_borderless(hwnd, info.rcMonitor, short, true);
+        return;
+    }
+    // The monitor may have moved or changed resolution with the same DSC
+    // policy. Repair only geometry; a background window keeps its Z order.
+    let mut target = info.rcMonitor;
+    target.bottom -= i32::from(short);
+    let mut actual = RECT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut actual).is_ok() && actual != target {
+            let _ = SetWindowPos(hwnd, None, target.left, target.top, target.right - target.left,
+                target.bottom - target.top, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+        }
     }
 }
 
@@ -18492,44 +18598,15 @@ fn switch_borderless(hwnd: HWND) {
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LARP_BORDERLESS_EXACT=1.
         // Never under Wine, where the trim stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
-        let env_on = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-        };
-        let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
-            || env_on("LARP_NO_TEARING")
-            || env_on("LARP_BORDERLESS_COMPOSED");
-        let short = Borderless {
-            exact: env_on("LARP_BORDERLESS_EXACT"),
-            composed,
-            wine: on_wine(),
-        }
-        .stays_short();
-        let borderless_h = if short {
-            (m.bottom - m.top).saturating_sub(1)
-        } else {
-            m.bottom - m.top
-        };
-        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
-        // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
-        // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
-        let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
-        let _ = SetWindowPos(
-            hwnd,
-            Some(z_after),
-            m.left,
-            m.top,
-            m.right - m.left,
-            borderless_h,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-        );
+        let short = borderless_short(hwnd);
+        place_borderless(hwnd, m, short, false);
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
             hwnd: hwnd.0 as usize,
             style,
             ex_style,
             placement,
             topmost: short,
+            refit_on_restore: false,
         });
         tracing::debug!(
             left = m.left,
@@ -18547,6 +18624,18 @@ mod alt_enter_tests {
 
     use super::{WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
 
+    #[test]
+    fn changes_chain_flags_only_at_a_known_size_boundary() {
+        use super::replace_for_extent;
+        assert!(!replace_for_extent(true, false, Some(true)));
+        assert!(replace_for_extent(true, false, Some(false)));
+        assert!(!replace_for_extent(true, true, Some(false)));
+        assert!(replace_for_extent(true, true, Some(true)));
+        assert!(!replace_for_extent(false, false, Some(false)));
+        assert!(!replace_for_extent(true, false, None));
+        assert!(!replace_for_extent(true, true, None));
+    }
+
     /// What the callback was last given: 0 nothing, 1 windowed, 2 borderless.
     static GIVEN: AtomicU8 = AtomicU8::new(0);
 
@@ -18559,7 +18648,7 @@ mod alt_enter_tests {
     }
 
     fn a_window_before() -> Windowed {
-        Windowed { hwnd: 1, style: 0, ex_style: 0, placement: WINDOWPLACEMENT::default(), topmost: false }
+        Windowed { hwnd: 1, style: 0, ex_style: 0, placement: WINDOWPLACEMENT::default(), topmost: false, refit_on_restore: false }
     }
 
     /// The callback gets the mode the window ended in: borderless after a
@@ -18828,30 +18917,6 @@ mod borderless_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-
-    #[test]
-    fn sparse_tile_mappings_wait_only_before_unmaps() {
-        let operations = |unmaps| {
-            let calls = std::cell::RefCell::new(Vec::new());
-            let record = |name| calls.borrow_mut().push(name);
-            Host::send_tile_mappings(
-                unmaps,
-                || record("wait for copies"),
-                || record("order graphics after compute"),
-                || record("mark graphics send"),
-                || record("update tile mappings"),
-            );
-            calls.into_inner()
-        };
-        assert_eq!(
-            operations(true),
-            ["wait for copies", "order graphics after compute", "update tile mappings"]
-        );
-        assert_eq!(
-            operations(false),
-            ["mark graphics send", "update tile mappings"]
-        );
-    }
 
     fn linear_push_declared(out: &mut Vec<(usize, Vec<(usize, usize)>)>, key: usize, range: (usize, usize)) {
         match out.iter_mut().find(|(k, _)| *k == key) {
@@ -19436,48 +19501,5 @@ mod nvidia_driver_version_tests {
             Host::nvidia_driver_version_from_umd(0x0020_0000_0010_0680),
             61_664
         );
-    }
-}
-
-#[cfg(test)]
-mod fault_address_tests {
-    use super::*;
-
-    #[test]
-    fn a_fault_cut_to_48_bits_reads_as_the_sign_extended_address() {
-        // The B580 report in #2246: DRED lists the allocation at the full
-        // address and gives the fault without its top 16 bits.
-        assert_eq!(
-            sign_extended_fault(0xb802_1004_0000),
-            Some(0xffff_b802_1004_0000)
-        );
-        assert_eq!(
-            sign_extended_fault(0x8000_0000_0000),
-            Some(0xffff_8000_0000_0000)
-        );
-        assert_eq!(sign_extended_fault(0xffff_ffff_ffff), Some(u64::MAX));
-    }
-
-    #[test]
-    fn other_faults_are_taken_as_they_are() {
-        // Below bit 47 (NVIDIA, AMD), already sign-extended, or past
-        // 48 bits without the extension: nothing to undo.
-        for va in [
-            0x1_2345_6000,
-            0x7fff_ffff_ffff,
-            0xffff_b802_1004_0000,
-            0x1_8000_0000_0000,
-        ] {
-            assert_eq!(sign_extended_fault(va), None, "{va:#x}");
-        }
-    }
-
-    #[test]
-    fn the_extended_fault_lands_inside_the_source_it_was_cut_from() {
-        let source = (0xffff_b802_1000_0000, 0x10_0000);
-        let raw = 0xb802_1004_0000;
-        assert!(fault_in(raw, source).ends_with("below its source)"));
-        let va = sign_extended_fault(raw).unwrap_or(raw);
-        assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
     }
 }

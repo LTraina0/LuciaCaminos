@@ -87,6 +87,8 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
+mod present_policy;
+mod intel_vrr;
 pub mod nvapi;
 mod indirect;
 pub mod list;

@@ -103,27 +103,50 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Detours the title's spatial audio endpoint initializer
-/// (`larp_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
-/// default endpoint and fall back to a working spatial render endpoint.
-/// Call before the title runs.
-pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
-    let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
-        tracing::debug!("hook: none for this build (spatial audio fallback)");
+/// Let a spatial output object consume an exact fit from its PCM ring.
+pub fn audio_spatial_exact_fit(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
         return;
-    };
-    // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
-    // thread runs yet.
-    match unsafe { larp_hle::spatial_fallback::install(base, spec) } {
-        Ok(()) => tracing::debug!(
-            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
-            spec.init.rva
-        ),
-        Err(e) => tracing::warn!(
-            "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
-            spec.init.rva
-        ),
     }
+    const SITES: [usize; 2] = [0x43ae044, 0x43ae496];
+    const ORIGINAL: [u8; 20] = [
+        0x44, 0x8b, 0x44, 0x24, 0x24, // mov r8d, [rsp+24h]: frame count
+        0x89, 0xc0, // mov eax, eax (the prior mov eax, [rax+8] already zero-extends)
+        0x4a, 0x8d, 0x0c, 0x85, 0x00, 0x00, 0x00, 0x00, // lea rcx, [r8*4]
+        0x48, 0x39, 0xc1, // cmp rcx, rax: requested vs. ready bytes
+        0x73, 0x14, // jae skip
+    ];
+    const EXACT_FIT: [u8; 20] = [
+        0x44, 0x8b, 0x44, 0x24, 0x24, // mov r8d, [rsp+24h]
+        0x4a, 0x8d, 0x0c, 0x85, 0x00, 0x00, 0x00, 0x00, // lea rcx, [r8*4]
+        0xe3, 0x19, // jrcxz skip: no PCM to submit in an empty update
+        0x48, 0x39, 0xc1, // cmp rcx, rax
+        0x77, 0x14, // ja skip: an equal, positive request can drain the ring
+    ];
+
+    for rva in SITES {
+        // SAFETY: the full hash selects these mapped instruction ranges.
+        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, ORIGINAL.len()) };
+        if found != ORIGINAL {
+            tracing::warn!("hook: spatial audio exact fit at title+{rva:#x} has unexpected instructions");
+            return;
+        }
+    }
+
+    for (index, rva) in SITES.into_iter().enumerate() {
+        // SAFETY: both original sequences were verified, and the title has not started.
+        if let Err(error) = unsafe { larp_loader::patch(base + rva, &ORIGINAL, &EXACT_FIT) } {
+            tracing::warn!("hook: spatial audio exact fit at title+{rva:#x} could not be applied: {error}");
+            if index != 0 {
+                // SAFETY: the first site was patched above and the title still has not started.
+                if let Err(error) = unsafe { larp_loader::patch(base + SITES[0], &EXACT_FIT, &ORIGINAL) } {
+                    tracing::warn!("hook: spatial audio exact fit could not restore the first site: {error}");
+                }
+            }
+            return;
+        }
+    }
+    tracing::info!("hook: spatial audio can drain a full output block when the ring has exactly enough PCM");
 }
 
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
@@ -1152,6 +1175,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             starved: base + p.starved,
             peak: base + p.peak,
             categories: base + p.categories,
+            category_used: base + p.category_used,
         },
         larp_hle::modules::dstorage::destination_in_flight,
         budget,
@@ -2393,59 +2417,6 @@ pub fn settings(blake3_hex: &str, base: usize) {
         }
     }
     larp_hle::settings::hooked(m, live);
-}
-
-/// Holds the title's world LOD scale at the value the layer's `lod_scale`
-/// option asked for, in the image at `base`, if it is a build we have them
-/// for (`larp_game::hooks::LodScale`). The title's LOD start-up stores 1.0
-/// into it (+0x1df504d) and a subsystem init stores 0.0 (+0x5c7c855), and
-/// its per-frame consumer divides by it, so either would leave the setting
-/// ignored (or the distances infinite) for the rest of the session. The
-/// check runs inside the settings manager update's condition, which the
-/// title asks every frame in the world; when that is not hooked, a thread
-/// every half second instead. The metres global beside it (+0x6b520b0) is
-/// only written by the title's own settings apply and never clobbered, so
-/// the hold never writes it. Call before the title runs, after
-/// `settings`.
-pub fn lod_scale(blake3_hex: &str, base: usize) {
-    const WITHOUT: &str = "the title's LOD start-up wins after it runs";
-    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
-        tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
-        return;
-    };
-    larp_hle::settings::lod_scale_at(base + r.scale);
-    if larp_hle::settings::live() {
-        return;
-    }
-    tracing::info!(
-        "settings: the update's condition is not watched: object detail distance held by a thread"
-    );
-    let started = std::thread::Builder::new().name("larp-lod".to_owned()).spawn(|| loop {
-        larp_hle::settings::lod_scale_once();
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    });
-    if let Err(error) = started {
-        tracing::warn!(
-            "settings: object detail distance is not held, its thread did not start: {error}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod lod_scale_tests {
-    use super::RETAIL_BUILD;
-
-    /// The two globals are where T0's sweep found every write and read of
-    /// them: the scale the LOD start-up resets and the metres the apply
-    /// makes of it.
-    #[test]
-    fn the_globals_are_where_the_title_keeps_them() {
-        let r = larp_game::hooks::hooks(RETAIL_BUILD)
-            .and_then(|h| h.lod_scale)
-            .expect("the build's entry");
-        assert_eq!(r.scale, 0x0a15_e200);
-        assert_eq!(r.metres, 0x06b5_20b0);
-    }
 }
 
 /// The title's camera selector as it was, the accessor of the object that

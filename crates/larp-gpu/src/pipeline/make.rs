@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::Shader;
+use super::{Shader, phase};
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -50,6 +50,7 @@ pub(crate) struct Pending {
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
+    trace: phase::Target,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
     /// It was made with nothing asking for it and released
@@ -98,6 +99,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
+            trace: phase::Target::new(&key),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -113,13 +115,15 @@ impl Pending {
     /// (`super::quad_pipeline`): the same shaders and graphics state, and a key
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
+        let key = quad_key(&base.key);
         Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
-            key: quad_key(&base.key),
+            trace: phase::Target::new(&key),
+            key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
@@ -142,9 +146,18 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
-        if self.made.get().is_some() {
-            return;
+    fn make(&self, role: &'static str) {
+        self.trace.making(role, || {
+            let state = self.make_inner();
+            if let Some(t) = phase::active() {
+                t.end("make_result", state);
+            }
+        });
+    }
+
+    fn make_inner(&self) -> &'static str {
+        if let Some(already) = self.made.get() {
+            return if already.is_some() { "already_ready" } else { "failed" };
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
@@ -152,7 +165,7 @@ impl Pending {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
-            return;
+            return "failed";
         }
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
@@ -246,9 +259,9 @@ impl Pending {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
-            return;
+            return "released";
         };
-        if made.is_none() || !self.release_if_unasked(keep_resident) {
+        let state = if made.is_none() || !self.release_if_unasked(keep_resident) {
             if world && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
@@ -257,11 +270,14 @@ impl Pending {
             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
+            let available = made.is_some();
             let _ = self.made.set(made);
+            if available { "ready" } else { "failed" }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
-        }
+            "released"
+        };
         {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -277,6 +293,7 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+        state
     }
 
     /// Leaves a disk-warmed pipeline available to be queued by its first
@@ -631,6 +648,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
+        if let Some(t) = p.trace.timer() {
+            t.until(t.start, "first_use", format_args!("frame={} ready={}", frame, p.made.get().is_some_and(Option::is_some)));
+        }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -641,6 +661,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        let trace = p.trace.timer();
         start(p, REQUESTED);
         match budgeted_wait(
             p.lasting(),
@@ -674,6 +695,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     }
                 }
             }
+        }
+        if let Some(t) = trace {
+            t.end("title_wait", format_args!("frame={} ready={}", frame, p.made.get().is_some_and(Option::is_some)));
         }
     }
     p.made.get()?.as_ref()
@@ -1127,13 +1151,20 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let timer = p.trace.timer();
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let locked = timer.map(|_| Instant::now());
     let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
-        return false;
+    let claimed = state == QUEUED || state == REQUESTED;
+    if claimed {
+        p.queue_state.store(MAKING, Ordering::Relaxed);
     }
-    p.queue_state.store(MAKING, Ordering::Relaxed);
-    true
+    drop(queue);
+    if let (Some(t), Some(at)) = (timer, locked) {
+        t.until(at, "queue_claim_lock", if claimed { "claimed" } else { "already_taken" });
+        if claimed { t.point(at, "queue_take_title", "claimed"); }
+    }
+    claimed
 }
 
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
@@ -1145,7 +1176,7 @@ fn claim(p: &Pending) -> bool {
 /// ([`super::blobs::in_play`]).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
+    super::blobs::in_play(|| p.make("make_title"));
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1900,12 +1931,19 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            p.make("make_inline");
         }
         return;
     }
+    enqueue(p, priority);
+}
+
+fn enqueue(p: &Arc<Pending>, priority: u8) {
+    let timer = p.trace.timer();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
+    let locked = timer.map(|_| Instant::now());
+    let change = queue.push(p, priority);
+    if let Some(new) = change {
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
             PEAK.fetch_max(waiting, Ordering::Relaxed);
@@ -1913,12 +1951,27 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         AVAILABLE.notify_one();
     }
+    let state = timer.map(|_| p.queue_state.load(Ordering::Relaxed));
+    drop(queue);
+    if let (Some(t), Some(at), Some(state)) = (timer, locked, state) {
+        t.until(at, "queue_start_lock", priority);
+        // All transitions are serialized under QUEUE. Emit after unlocking.
+        let action = match (priority, change) {
+            (REQUESTED, Some(_)) => "queue_requested",
+            (_, Some(_)) => "queue_enqueued",
+            _ => "queue_observed",
+        };
+        t.point(at, action, state);
+    }
 }
 
 fn next(worker: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop(worker) {
+            let timer = p.trace.timer();
+            drop(queue);
+            if let Some(t) = timer { t.until(t.start, "queue_take_worker", worker); }
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -2089,7 +2142,7 @@ fn workers() -> bool {
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
-                            p.make();
+                            p.make("make_worker");
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself
@@ -2672,6 +2725,42 @@ mod tests {
             quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    /// Exercises the production promotion, dequeue and title-claim paths in
+    /// a fresh process. This uses the real global queue but starts no pool
+    /// or native device; the maker closures have no compilation workload.
+    #[test]
+    #[ignore = "run by exact name in a separate process to exercise the global queue"]
+    fn targeted_queue_routes_in_an_empty_process() {
+        larp_core::logging::init();
+        let targets = phase::TARGETS.map(|key| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.trace = phase::Target::select(key, true);
+            Arc::new(p)
+        });
+        for p in &targets[..2] {
+            enqueue(p, QUEUED);
+            enqueue(p, REQUESTED);
+        }
+        let mut seen = std::thread::scope(|s| {
+            let consumers: Vec<_> = (0..2).map(|id| s.spawn(move || {
+                let p = next(id);
+                assert!(!claim(&p));
+                p.trace.making("make_worker", || ());
+                Arc::as_ptr(&p) as usize
+            })).collect();
+            consumers.into_iter().map(|c| c.join().unwrap()).collect::<Vec<_>>()
+        });
+        let mut expected = targets[..2].iter().map(|p| Arc::as_ptr(p) as usize).collect::<Vec<_>>();
+        seen.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(seen, expected);
+
+        let title = &targets[2];
+        enqueue(title, REQUESTED);
+        assert!(claim(title));
+        title.trace.making("make_title", || ());
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {

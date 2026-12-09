@@ -348,9 +348,7 @@ impl GraphicsState {
                     e.AlignedByteOffset
                 };
                 let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
-                // Saturating: a catalog record can name an offset near
-                // u32::MAX, which wrapped (or panicked in debug) here.
-                next[slot] = offset.saturating_add(bytes);
+                next[slot] = offset + bytes;
                 Input {
                     slot: slot as u32,
                     offset,
@@ -693,7 +691,13 @@ impl HostPipeline {
             if quad { s.quad_translated() } else { s.translated() }
         }
         for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+            let timer = super::phase::active();
+            let memory_hit = timer.map(|_| if quad { s.quad.get().is_some() } else { s.translated.get().is_some() });
+            let translation = translation(s, quad);
+            if let (Some(t), Some(hit)) = (timer, memory_hit) {
+                t.end(if hit { "shader_memory" } else { "shader_acquire" }, &s.hash);
+            }
+            translation?;
         }
         let host = host()?;
 
@@ -833,7 +837,10 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let root_timer = super::phase::active();
+        let signature = root_signature(&host.device, &params, &samplers, compute.is_some());
+        if let Some(t) = root_timer { t.end("root_signature", signature.is_ok()); }
+        let (root, mut root_blob) = match signature {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");

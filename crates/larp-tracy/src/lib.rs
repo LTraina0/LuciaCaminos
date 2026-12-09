@@ -28,6 +28,10 @@
 #[doc(hidden)]
 pub use tracy_client as __client;
 
+mod shader_zones;
+#[doc(hidden)]
+pub use shader_zones::{ShaderZone, observe_shader_zones};
+
 /// Whether this build is a Tracy client: code that gathers figures only for
 /// a plot is put under `if larp_tracy::ON`.
 pub const ON: bool = cfg!(feature = "tracy");
@@ -255,12 +259,12 @@ macro_rules! location {
 /// recorded while a profiler is connected.
 #[cfg(feature = "tracy")]
 #[macro_export]
-macro_rules! zone {
+macro_rules! __tracy_zone {
     ($name:literal) => {
         if $crate::connected() { $crate::Zone::at($crate::location!($name)) } else { $crate::Zone::off() }
     };
     ($name:literal, $($text:tt)+) => {{
-        let zone = $crate::zone!($name);
+        let zone = $crate::__tracy_zone!($name);
         zone.text(format_args!($($text)+));
         zone
     }};
@@ -269,7 +273,7 @@ macro_rules! zone {
 /// recorded while a profiler is connected.
 #[cfg(not(feature = "tracy"))]
 #[macro_export]
-macro_rules! zone {
+macro_rules! __tracy_zone {
     ($name:literal) => {
         $crate::Zone::off()
     };
@@ -279,6 +283,19 @@ macro_rules! zone {
         }
         $crate::Zone::off()
     }};
+}
+
+/// Preserve the existing Tracy scopes while allowing a targeted observer to
+/// time exactly the translator and cache-read bodies in ordinary builds.
+#[macro_export]
+macro_rules! zone {
+    ("shader: translate") => {
+        ($crate::__tracy_zone!("shader: translate"), $crate::ShaderZone::new("shader_translate"))
+    };
+    ("shader cache: read") => {
+        ($crate::__tracy_zone!("shader cache: read"), $crate::ShaderZone::new("shader_disk_read"))
+    };
+    ($($args:tt)*) => { $crate::__tracy_zone!($($args)*) };
 }
 
 /// [`zone!`] in a path that runs thousands of times a frame: recorded only

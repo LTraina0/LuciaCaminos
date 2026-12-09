@@ -55,10 +55,10 @@
 //! the title's pager keeps it, under the title's own lock
 //! (`g_xmem_pager_lock`, through the title's lock functions): a block adds
 //! its chunk's size rounded to 64 KiB at the map's success, a new small
-//! page adds 64 KiB, a small page emptied takes it back. A map whose
-//! estimate does not fit under `g_mem_stream_pool_budget` is refused and
-//! sets `g_mem_stream_starved`; a new small page is refused when the
-//! counter stands at the budget. The peak is kept. This module keeps its
+//! page adds 64 KiB, a small page emptied takes it back. Maps reserve room
+//! for their blocks and check `g_mem_stream_pool_budget` before opening a
+//! small page. Reusing slots costs no room. Budget refusals set
+//! `g_mem_stream_starved`. The peak is kept. This module keeps its
 //! own count from what it holds, for the frame line beside the title's.
 //!
 //! **The GPU side.** Nothing of the arena is on the card: a buffer whose
@@ -78,7 +78,7 @@
 //! block released meanwhile is not handed out again until the read is done.
 //! Here a block or an emptied small page that a read the layer serves still
 //! writes ([`install`]'s question, answered by the storage queue) rests
-//! until it does not, and is looked at again before the next block is taken.
+//! until it does not. It is checked on the frame-line interval and before the next block is taken.
 //! The title's count leaves at the release, as the title's does.
 //!
 //! **Checks.** A wrong hand-out corrupts memory silently. Every hand-out is
@@ -88,6 +88,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -119,6 +120,8 @@ pub struct Title {
     /// `g_mem_stream_category_budgets`: [`CATEGORIES`] budgets of eight
     /// bytes each.
     pub categories: usize,
+    /// Byte counts in the title's parallel table, one per quota in the same order.
+    pub category_used: usize,
 }
 
 /// The title's streaming categories, each with a budget of its own.
@@ -307,10 +310,10 @@ fn title() -> &'static Title {
 }
 
 /// The title's lock, held while this lives.
-struct Locked(&'static Title);
+struct Locked<'a>(&'a Title);
 
-impl Locked {
-    fn take() -> Locked {
+impl Locked<'static> {
+    fn take() -> Self {
         let t = title();
         // SAFETY: the title's lock function on its lock, as its pager calls it.
         let lock: extern "system" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
@@ -319,7 +322,7 @@ impl Locked {
     }
 }
 
-impl Drop for Locked {
+impl Drop for Locked<'_> {
     fn drop(&mut self) {
         // SAFETY: as above.
         let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
@@ -327,7 +330,7 @@ impl Drop for Locked {
     }
 }
 
-impl Locked {
+impl Locked<'_> {
     fn used(&self) -> u64 {
         // SAFETY: the title's counter, eight bytes in its image; written
         // under the lock this holds.
@@ -504,6 +507,18 @@ fn settle_resting(
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+static HAS_RESTING: AtomicBool = AtomicBool::new(false);
+
+/// Reclaim returned pages even while maps keep reusing slots or failing admission.
+fn reclaim_resting() {
+    if !HAS_RESTING.load(Relaxed) {
+        return;
+    }
+    let Ok(mut state) = STATE.try_lock() else { return };
+    if let Some(state) = state.as_mut() {
+        state.settle();
+    }
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -556,6 +571,7 @@ impl State {
     fn give(&mut self, page: u32, order: usize, committed: u32) {
         if self.written(page, order) {
             self.resting.push((page, order, committed));
+            HAS_RESTING.store(true, Relaxed);
             add(RESTED, 1);
         } else {
             self.decommit(page, committed);
@@ -565,11 +581,20 @@ impl State {
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
+        if self.resting.is_empty() {
+            return;
+        }
+        self.settle_with(Self::written_at);
+        HAS_RESTING.store(!self.resting.is_empty(), Relaxed);
+    }
+
+    fn settle_with(&mut self, written: impl FnMut(usize, u32, usize) -> bool) {
         let base = self.base;
+        let mut written = written;
         let (resting, buddy) = (&mut self.resting, &mut self.buddy);
         settle_resting(
             resting,
-            |page, order| Self::written_at(base, page, order),
+            |page, order| written(base, page, order),
             |page, order, committed| {
                 Self::decommit_at(base, page, committed);
                 buddy.give(page, order);
@@ -699,9 +724,9 @@ impl State {
     }
 
     /// `n` slots (1 to 16) in a small page of the class, from an existing
-    /// page if one has them; a new page adds 64 KiB to the title's count,
-    /// unless it stands at the budget.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
+    /// page if one has them. Charge a new page to the map's remaining room
+    /// and to the title's count only after it is committed.
+    fn slots(&mut self, t: &Locked, n: u32, gpu: bool, room: &mut u64) -> Option<usize> {
         if n <= 15 {
             let found = (n as usize..=16)
                 .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
@@ -715,8 +740,9 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
-        if t.used() == t.budget() {
-            refuse(REFUSED_BUDGET, asked);
+        if *room < PAGE as u64 {
+            t.starve();
+            refuse(REFUSED_BUDGET, PAGE as u64);
             return None;
         }
         self.settle();
@@ -729,6 +755,7 @@ impl State {
             refuse(REFUSED_ROOM, asked);
             return None;
         }
+        *room -= PAGE as u64;
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
@@ -820,46 +847,91 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let t = Locked::take();
-    // SAFETY: the map's header and chunks, by the contract.
-    let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
-    let count = virtuals + physicals;
-    // SAFETY: as above.
-    let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
-    // The title's estimate before any hand-out: blocks by their 64 KiB, the
-    // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
-    // KiB pages they would fill together.
-    let (mut slots, mut blocks) = (0u32, 0u64);
-    for i in 0..count {
-        let s = size(i);
-        if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
-        } else {
-            blocks = blocks.wrapping_add(round64k(s));
-        }
-    }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
-        t.starve();
-        refuse(REFUSED_BUDGET, total);
-        return false;
-    }
+    // SAFETY: the map is live under the caller's contract.
+    let Some(admission) = (unsafe { admit_map_blocks(&t, map) }) else { return false };
     let mut g = state();
     let Some(st) = g.as_mut() else {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
     };
+    // SAFETY: the same map contract applies to the hand-out under both locks.
+    unsafe { alloc_map_in(st, &t, map, admission) }
+}
+
+struct MapAdmission {
+    virtuals: usize,
+    count: usize,
+    blocks: u64,
+    room: u64,
+}
+
+/// Checks what must use new pages without waiting on the arena lock.
+/// The map has the same ABI and validity requirements as [`alloc_map`].
+unsafe fn admit_map_blocks(t: &Locked, map: *mut u8) -> Option<MapAdmission> {
+    // SAFETY: the map's header and chunks, by the contract.
+    let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
+    let count = virtuals + physicals;
+    // SAFETY: as above.
+    let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
+    // Reserve the exact cost of all large blocks before a small chunk can
+    // open a page. Keep that reservation local until the whole map succeeds.
+    let blocks = (0..count).map(size).filter(|&s| s >= BIG).try_fold(0u64, |total, s| {
+        let bytes = s.checked_add(PAGE as u64 - 1)? & !(PAGE as u64 - 1);
+        total.checked_add(bytes)
+    });
+    let Some(blocks) = blocks else {
+        breach(format_args!("the blocks of a resource map overflow its byte count; it is refused"));
+        return None;
+    };
+    let Some(room) = t.budget().checked_sub(t.used()).and_then(|room| room.checked_sub(blocks)) else {
+        t.starve();
+        refuse(REFUSED_BUDGET, blocks);
+        return None;
+    };
+    Some(MapAdmission { virtuals, count, blocks, room })
+}
+
+/// Hands out one resource map with the title and arena locks already held.
+/// The admission belongs to this map and the title lock remains held.
+unsafe fn alloc_map_in(st: &mut State, t: &Locked, map: *mut u8, admission: MapAdmission) -> bool {
+    let MapAdmission { virtuals, count, blocks, mut room } = admission;
+    // SAFETY: the map stays live while it is handed out, by the caller's contract.
+    let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
+    if room < PAGE as u64 && count > 1 {
+        // A later small chunk that cannot fit now cannot fit after earlier
+        // chunks take slots either. Avoid committing and undoing their blocks.
+        // The first chunk already has a cheap failure path with nothing to undo.
+        let mut needed = [0usize; 2];
+        for i in 1..count {
+            let bytes = size(i);
+            if bytes < BIG {
+                let class = usize::from(i >= virtuals);
+                needed[class] = needed[class].max(slots_for(bytes) as usize);
+            }
+        }
+        if needed.iter().enumerate().any(|(class, &n)| {
+            n != 0 && st.runs[class][n..].iter().all(BTreeSet::is_empty)
+        }) {
+            t.starve();
+            refuse(REFUSED_BUDGET, PAGE as u64);
+            add(REFUSED_MAPS, 1);
+            return false;
+        }
+    }
+    // The ABI has two byte-sized counts. Staging their destinations on the
+    // stack keeps the caller's map unchanged if any hand-out fails.
+    let mut destinations = [MaybeUninit::<usize>::uninit(); 2 * u8::MAX as usize];
     let mut done = 0;
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu)
+            st.slots(t, slots_for(s), gpu, &mut room)
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
         let Some(at) = at else { break };
-        // SAFETY: as above.
-        unsafe { chunk(map, i).add(1).write_unaligned(at as u64) };
+        destinations[i].write(at);
         done += 1;
     }
     if done < count {
@@ -867,10 +939,10 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // keeps only what its small pages did.
         for i in (0..done).rev() {
             let s = size(i);
-            // SAFETY: as above.
-            let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
+            // SAFETY: only the first `done` destinations were written.
+            let at = unsafe { destinations[i].assume_init() };
             if s < BIG {
-                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
@@ -879,11 +951,16 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         add(REFUSED_MAPS, 1);
         return false;
     }
+    if blocks != 0 {
+        t.set_used(t.used() + blocks);
+    }
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
+        // SAFETY: all destinations were written, and the caller owns the map.
+        let at = unsafe { destinations[i].assume_init() };
+        unsafe { chunk(map, i).add(1).write_unaligned(at as u64) };
         if s >= BIG {
-            t.set_used(t.used().wrapping_add(round64k(s)));
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
@@ -1043,7 +1120,8 @@ const SYSTEM_NS: usize = 24;
 const IN_FLIGHT_ASKS: usize = 25;
 const IN_FLIGHT_NS: usize = 26;
 /// The bytes asked for by the hand-outs refused for the budget and for room
-/// (a refused map's estimate; a refused chunk's blocks or slots).
+/// (the blocks or new small page needed at a budget gate, or the requested
+/// chunk when room in the arena ran out).
 const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
 const COUNTS: usize = 29;
@@ -1178,9 +1256,36 @@ fn title_use() -> (u64, u64) {
     }
 }
 
+/// Take an observational copy without borrowing concurrently written title data.
+fn category_sample(address: usize) -> Option<[u64; CATEGORIES]> {
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    let mut values = [0u64; CATEGORIES];
+    let bytes = std::mem::size_of_val(&values);
+    let mut read = 0;
+    // SAFETY: the kernel checks the source, and the destination spans exactly 'bytes'.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), address as _, values.as_mut_ptr().cast(), bytes, &mut read)
+    };
+    (ok != 0 && read == bytes).then_some(values)
+}
+
+/// Temporary, lightweight streaming measurements for a controlled budget comparison.
+pub fn stream_diag_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_STREAM_DIAG").as_deref() == Ok("1"))
+}
+
+/// Optional DirectStorage queue snapshot for each pager reporting interval.
+static STORAGE_REPORT: OnceLock<fn()> = OnceLock::new();
+
+pub fn on_stream_report(report: fn()) {
+    let _ = STORAGE_REPORT.set(report);
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
+    reclaim_resting();
     if ARENA[1].load(Relaxed) == 0 {
         return;
     }
@@ -1193,6 +1298,21 @@ pub(crate) fn line(frames: f64) {
         room: n[REFUSED_ROOM],
         room_bytes: n[REFUSED_ROOM_BYTES],
     };
+    if stream_diag_enabled() {
+        let (used, budget) = title_use();
+        let t = title();
+        let category_used = category_sample(t.category_used);
+        let category_budget = category_sample(t.categories);
+        tracing::info!(
+            category_used_bytes = ?category_used, category_budget_bytes = ?category_budget,
+            frames, refused_budget = n[REFUSED_BUDGET], maps_undone = n[REFUSED_MAPS],
+            refused_room = n[REFUSED_ROOM], pool_used_bytes = used, pool_budget_bytes = budget,
+            arena_committed_bytes = COMMITTED.load(Relaxed), "stream diagnostic: pager interval"
+        );
+        if let Some(report) = STORAGE_REPORT.get() {
+            report();
+        }
+    }
     let said = if must_note(refused, REFUSALS_HELD.load(Relaxed)) {
         let mut r = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
         let said = r.note(std::time::Instant::now(), refused);
@@ -1263,6 +1383,120 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    static WIN32_ARENA_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn full_pool_reuses_slots_and_mixed_maps_roll_back() {
+        let _serial = WIN32_ARENA_TEST.lock().unwrap();
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+
+        extern "system" fn unlock_for_test(_: usize) {}
+
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let mut state = State::new(base, 4);
+        let mut used = 0u64;
+        let mut budget = PAGE as u64;
+        let mut peak = 0u64;
+        let mut starved = 0u8;
+        let title = Title {
+            lock: 0,
+            lock_fn: 0,
+            unlock_fn: unlock_for_test as *const () as usize,
+            used: (&raw mut used) as usize,
+            budget: (&raw mut budget) as usize,
+            starved: (&raw mut starved) as usize,
+            peak: (&raw mut peak) as usize,
+            categories: 0,
+            category_used: 0,
+        };
+        let locked = Locked(&title);
+        let try_map = |state: &mut State, words: &mut [u64]| {
+            let map = words.as_mut_ptr().cast();
+            // SAFETY: the test's maps have the stated header and live chunks.
+            unsafe { admit_map_blocks(&locked, map).is_some_and(|admission| alloc_map_in(state, &locked, map, admission)) }
+        };
+        let mut first = [1, 0, 0, 0, SLOT as u64];
+        let mut second = first;
+        let mut zero = [1, 0, 0, 0, 0];
+        assert!(try_map(&mut state, &mut first));
+        assert!(try_map(&mut state, &mut second));
+        assert!(try_map(&mut state, &mut zero));
+        assert_eq!((first[3], second[3], zero[3]), (base as u64, (base + SLOT) as u64, (base + 2 * SLOT) as u64));
+        assert_eq!((used, state.counted, peak, starved), (PAGE as u64, PAGE as u64, PAGE as u64, 0));
+
+        // The CPU reuses a slot, but the GPU cannot share its page.
+        let mixed = [0x0101, 9, 0, 10, SLOT as u64, 0, 11, SLOT as u64];
+        let mut denied = mixed;
+        assert!(!try_map(&mut state, &mut denied));
+        assert_eq!(denied, mixed);
+        assert_eq!((used, state.counted, starved), (PAGE as u64, PAGE as u64, 1));
+        assert_eq!(state.small[&0].used, 0b111);
+
+        // The large block fits. Its reservation prevents the GPU's small
+        // page from pushing the combined map over the budget.
+        budget += PAGE as u64;
+        assert_eq!(locked.budget(), budget);
+        starved = 0;
+        let mixed = [0x0101, 9, 0, 10, PAGE as u64, 0, 11, SLOT as u64];
+        let mut denied = mixed;
+        let operations = || (FRAME[COMMITS].load(Relaxed), FRAME[DECOMMITS].load(Relaxed));
+        let before = operations();
+        for _ in 0..2 {
+            assert!(!try_map(&mut state, &mut denied));
+        }
+        assert_eq!(operations(), before);
+        assert_eq!(denied, mixed);
+        assert_eq!((used, state.counted, peak, starved), (PAGE as u64, PAGE as u64, PAGE as u64, 1));
+        assert!(state.blocks.is_empty());
+
+        // The same block followed by a CPU slot can use the partially
+        // occupied CPU page even with no budget left after the block.
+        let mut fits = [2, 0, 0, 0, PAGE as u64, 0, 0, SLOT as u64];
+        assert!(try_map(&mut state, &mut fits));
+        assert_eq!(fits[6], (base + 3 * SLOT) as u64);
+        assert_eq!((used, state.counted), (budget, budget));
+        state.unslot(&locked, fits[6] as usize, 1, "the mixed map's slot");
+        assert!(state.unblock(fits[3] as usize, PAGE as u64, Kind::Cpu, "the mixed map's block").is_some());
+        locked.set_used(used - PAGE as u64);
+
+        // An arena shortage has its own reason even when the budget fits.
+        budget = 9 * PAGE as u64;
+        assert_eq!(locked.budget(), budget);
+        starved = 0;
+        let mut too_wide = [1, 9, 0, 10, 8 * PAGE as u64];
+        assert!(!try_map(&mut state, &mut too_wide));
+        assert_eq!(too_wide, [1, 9, 0, 10, 8 * PAGE as u64]);
+        assert_eq!((used, state.counted, starved), (PAGE as u64, PAGE as u64, 0));
+
+        // A chunk on the upper edge of the slot path occupies all slots.
+        // A chunk one byte larger must become a block.
+        let mut last_small = [1, 0, 0, 0, BIG - 1];
+        let mut first_block = [1, 0, 0, 0, BIG];
+        assert!(try_map(&mut state, &mut last_small));
+        assert!(try_map(&mut state, &mut first_block));
+        let page = state.page_of(last_small[3] as usize).unwrap();
+        assert_eq!(state.small[&page].used, u16::MAX);
+        let page = state.page_of(first_block[3] as usize).unwrap();
+        assert_eq!(state.blocks[&page].committed, 1);
+        assert!(state.unblock(first_block[3] as usize, PAGE as u64, Kind::Cpu, "the test's full block").is_some());
+        locked.set_used(used - PAGE as u64);
+        state.unslot(&locked, last_small[3] as usize, 16, "the test's full small page");
+
+        state.unslot(&locked, zero[3] as usize, 1, "the test's zero-sized chunk");
+        state.unslot(&locked, second[3] as usize, 1, "the test's second map");
+        state.unslot(&locked, first[3] as usize, 1, "the test's first map");
+        assert_eq!((used, state.counted), (0, 0));
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn category_measurements_preserve_order_and_signal_unreadable_data() {
+        let expected = [11u64, 23, 31, 47, 5, 62, 70, 81, 98, 0];
+        assert_eq!(category_sample(expected.as_ptr() as usize), Some(expected));
+        assert_eq!(category_sample(0), None);
+    }
+
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
@@ -1287,6 +1521,36 @@ mod tests {
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
         Refused { budget, budget_bytes, room, room_bytes }
+    }
+
+    #[test]
+    fn idle_reclamation_keeps_inflight_pages_and_returns_finished_pages_without_allocating() {
+        let _serial = WIN32_ARENA_TEST.lock().unwrap();
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+            VirtualQuery,
+        };
+        let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let mut state = State::new(base, 1);
+        let page = state.buddy.take(0).unwrap();
+        assert!(state.commit(page, 1));
+        state.resting.push((page, 0, 1));
+        let memory_state = || {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            assert_ne!(unsafe { VirtualQuery(base as *const _, &mut info, size_of_val(&info)) }, 0);
+            info.State
+        };
+
+        state.settle_with(|_, _, _| true);
+        assert_eq!(memory_state(), MEM_COMMIT);
+        assert!(state.buddy.take(0).is_none());
+
+        state.settle_with(|_, _, _| false);
+        assert_eq!(memory_state(), MEM_RESERVE);
+        assert!(state.resting.is_empty());
+        assert_eq!(state.buddy.take(0), Some(page));
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
     }
 
     #[test]

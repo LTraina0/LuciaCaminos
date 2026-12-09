@@ -700,12 +700,17 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let timer = super::phase::active();
+    let read = store.map_or(Found::Absent, |store| read(store, name));
+    if let Some(t) = timer {
+        t.end("blob_read", match &read { Found::Blob(_) => "found", Found::Absent => "absent", Found::Damaged => "damaged" });
+    }
+    let (found, replace) = match read {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(&blob))
+                trace_driver("driver_blob", || create(Some(&blob)))
             };
             match made {
                 Ok(pso) => {
@@ -754,7 +759,7 @@ fn pipeline_in<T>(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        trace_driver("driver_compile", || create(None))?
     };
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
@@ -770,7 +775,7 @@ fn pipeline_in<T>(
     let Some(store) = store else { return Ok(pso) };
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
-    let blob = cached_blob(&pso);
+    let blob = trace_driver("driver_get_blob", || cached_blob(&pso));
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
@@ -785,6 +790,13 @@ fn pipeline_in<T>(
         }
     }
     Ok(pso)
+}
+
+fn trace_driver<T>(phase: &'static str, call: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    let timer = super::phase::active();
+    let result = call();
+    if let Some(t) = timer { t.end(phase, result.as_ref().err().map_or(0, |e| e.code().0)); }
+    result
 }
 
 fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
