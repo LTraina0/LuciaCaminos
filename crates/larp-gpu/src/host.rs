@@ -8560,14 +8560,37 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
-                return Some(i);
+        fn find(
+            seen: &mut Vec<Seen>,
+            indices: &mut Option<FastMap<usize, usize>>,
+            hosted: &std::sync::Arc<Hosted>,
+        ) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            let found = match indices {
+                Some(indices) => indices.get(&key).copied(),
+                None => seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)),
+            };
+            if found.is_some() {
+                return found;
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+            // Small drains use a short linear scan. For larger
+            // drains, index the same Arc identities without reordering
+            // the textures' final transitions. Seen holds the Arcs live.
+            if let Some(indices) = indices {
+                indices.insert(key, i);
+            } else if seen.len() > 16 {
+                *indices = Some(
+                    seen.iter()
+                        .enumerate()
+                        .map(|(i, entry)| (std::sync::Arc::as_ptr(&entry.hosted) as usize, i))
+                        .collect(),
+                );
+            }
+            Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -8581,6 +8604,7 @@ impl Host {
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let mut indices = None;
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
@@ -8593,10 +8617,11 @@ impl Host {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(i) = find(&mut seen, &mut indices, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
                             }
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -8613,13 +8638,16 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let source = find(&mut seen, &mut indices, from);
+                            let destination = find(&mut seen, &mut indices, into);
+                            let (Some(f), Some(i)) = (source, destination) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
                             }
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -8636,7 +8664,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut seen, &mut indices, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
