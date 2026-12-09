@@ -78,7 +78,7 @@
 //! block released meanwhile is not handed out again until the read is done.
 //! Here a block or an emptied small page that a read the layer serves still
 //! writes ([`install`]'s question, answered by the storage queue) rests
-//! until it does not, and is looked at again before the next block is taken.
+//! until it does not. It is checked on the frame-line interval and before the next block is taken.
 //! The title's count leaves at the release, as the title's does.
 //!
 //! **Checks.** A wrong hand-out corrupts memory silently. Every hand-out is
@@ -507,6 +507,18 @@ fn settle_resting(
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+static HAS_RESTING: AtomicBool = AtomicBool::new(false);
+
+/// Reclaim returned pages even while maps keep reusing slots or failing admission.
+fn reclaim_resting() {
+    if !HAS_RESTING.load(Relaxed) {
+        return;
+    }
+    let Ok(mut state) = STATE.try_lock() else { return };
+    if let Some(state) = state.as_mut() {
+        state.settle();
+    }
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -559,6 +571,7 @@ impl State {
     fn give(&mut self, page: u32, order: usize, committed: u32) {
         if self.written(page, order) {
             self.resting.push((page, order, committed));
+            HAS_RESTING.store(true, Relaxed);
             add(RESTED, 1);
         } else {
             self.decommit(page, committed);
@@ -568,11 +581,20 @@ impl State {
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
+        if self.resting.is_empty() {
+            return;
+        }
+        self.settle_with(Self::written_at);
+        HAS_RESTING.store(!self.resting.is_empty(), Relaxed);
+    }
+
+    fn settle_with(&mut self, written: impl FnMut(usize, u32, usize) -> bool) {
         let base = self.base;
+        let mut written = written;
         let (resting, buddy) = (&mut self.resting, &mut self.buddy);
         settle_resting(
             resting,
-            |page, order| Self::written_at(base, page, order),
+            |page, order| written(base, page, order),
             |page, order, committed| {
                 Self::decommit_at(base, page, committed);
                 buddy.give(page, order);
@@ -1263,6 +1285,7 @@ pub fn on_stream_report(report: fn()) {
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
+    reclaim_resting();
     if ARENA[1].load(Relaxed) == 0 {
         return;
     }
@@ -1360,8 +1383,11 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    static WIN32_ARENA_TEST: Mutex<()> = Mutex::new(());
+
     #[test]
     fn full_pool_reuses_slots_and_mixed_maps_roll_back() {
+        let _serial = WIN32_ARENA_TEST.lock().unwrap();
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
 
         extern "system" fn unlock_for_test(_: usize) {}
@@ -1495,6 +1521,36 @@ mod tests {
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
         Refused { budget, budget_bytes, room, room_bytes }
+    }
+
+    #[test]
+    fn idle_reclamation_keeps_inflight_pages_and_returns_finished_pages_without_allocating() {
+        let _serial = WIN32_ARENA_TEST.lock().unwrap();
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+            VirtualQuery,
+        };
+        let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let mut state = State::new(base, 1);
+        let page = state.buddy.take(0).unwrap();
+        assert!(state.commit(page, 1));
+        state.resting.push((page, 0, 1));
+        let memory_state = || {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            assert_ne!(unsafe { VirtualQuery(base as *const _, &mut info, size_of_val(&info)) }, 0);
+            info.State
+        };
+
+        state.settle_with(|_, _, _| true);
+        assert_eq!(memory_state(), MEM_COMMIT);
+        assert!(state.buddy.take(0).is_none());
+
+        state.settle_with(|_, _, _| false);
+        assert_eq!(memory_state(), MEM_RESERVE);
+        assert!(state.resting.is_empty());
+        assert_eq!(state.buddy.take(0), Some(page));
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
     }
 
     #[test]
