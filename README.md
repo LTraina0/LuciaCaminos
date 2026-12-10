@@ -5,6 +5,7 @@ Esta revisão importa a base local 1abf780 e registra as correções no streamin
 nas filas de áudio XAPU e na preparação de cópias D3D12.
 
 - [Playbook e estado de validação do fork](docs/luciacaminos-playbook.md)
+- [Diário da bancada RTX 4060 Laptop e contribuições ao LarpCity](docs/luciacaminos-diario.md)
 - [Licença GPL-3.0-or-later](LICENSE)
 
 ## Documentação herdada do LarpCity

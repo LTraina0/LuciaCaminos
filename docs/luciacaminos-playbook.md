@@ -1,5 +1,7 @@
 # Playbook do LuciaCaminos
 
+O [diário da bancada e dos pull requests](luciacaminos-diario.md) acompanha as revisões posteriores, os resultados na RTX 4060 Laptop e o estado das contribuições ao LarpCity.
+
 Compile com **cargo build --release --locked -p larp**. Consulte a
 [configuração do Larp](setup-and-quickstart.md) para o layout da instalação.
 Os arquivos do jogo vêm da instalação local do usuário.
